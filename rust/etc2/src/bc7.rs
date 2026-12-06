@@ -110,20 +110,20 @@ fn quantize_endpoint(endpoint: [f32; 4], parity: u8) -> [u8; 4] {
 /// Least-squares endpoints for a set of texels and their indices, in the
 /// 1/64ths space the blend uses.
 fn fit_endpoints(texels: &[[u8; 4]], indices: &[u32; 16]) -> ([f32; 4], [f32; 4]) {
-    let mut sum_aa = 0.0f64;
-    let mut sum_ab = 0.0f64;
-    let mut sum_bb = 0.0f64;
-    let mut sum_ac = [0.0f64; 4];
-    let mut sum_bc = [0.0f64; 4];
+    let mut sum_aa = 0.0f32;
+    let mut sum_ab = 0.0f32;
+    let mut sum_bb = 0.0f32;
+    let mut sum_ac = [0.0f32; 4];
+    let mut sum_bc = [0.0f32; 4];
     for (texel, &index) in texels.iter().zip(indices.iter()) {
-        let weight = WEIGHTS4[index as usize] as f64 / 64.0;
+        let weight = WEIGHTS4[index as usize] as f32 * (1.0 / 64.0);
         let a = 1.0 - weight;
         let b = weight;
         sum_aa += a * a;
         sum_ab += a * b;
         sum_bb += b * b;
         for channel in 0..4 {
-            let value = texel[channel] as f64;
+            let value = texel[channel] as f32;
             sum_ac[channel] += a * value;
             sum_bc[channel] += b * value;
         }
@@ -131,38 +131,28 @@ fn fit_endpoints(texels: &[[u8; 4]], indices: &[u32; 16]) -> ([f32; 4], [f32; 4]
     let determinant = sum_aa * sum_bb - sum_ab * sum_ab;
     let mut low = [0.0f32; 4];
     let mut high = [0.0f32; 4];
-    if determinant.abs() < 1e-6 {
+    if determinant.abs() < 1e-4 {
         // Every texel landed on the same weight, so the line is not determined:
         // keep the endpoints where the caller put them.
         return (low, high);
     }
+    let inv_det = 1.0 / determinant;
     for channel in 0..4 {
-        let low_value = (sum_ac[channel] * sum_bb - sum_bc[channel] * sum_ab) / determinant;
-        let high_value = (sum_bc[channel] * sum_aa - sum_ac[channel] * sum_ab) / determinant;
-        low[channel] = low_value as f32;
-        high[channel] = high_value as f32;
+        low[channel] = (sum_ac[channel] * sum_bb - sum_bc[channel] * sum_ab) * inv_det;
+        high[channel] = (sum_bc[channel] * sum_aa - sum_ac[channel] * sum_ab) * inv_det;
     }
     (low, high)
 }
 
-/// Total error of a block for a pair of endpoints and its indices.
-fn block_error(texels: &[[u8; 4]], low: [u8; 4], high: [u8; 4], indices: &[u32; 16]) -> u64 {
-    let levels = build_levels(low, high);
-    let mut total = 0u64;
-    for (texel, &index) in texels.iter().zip(indices.iter()) {
-        total += level_error(&levels, index, texel) as u64;
-    }
-    total
-}
-
-/// Picks the indices of every texel for a pair of endpoints.
+/// Picks the indices of every texel for a pair of endpoints and returns the
+/// resulting total squared error so callers avoid a second pass.
 ///
 /// The level is found by projecting the texel onto the line the endpoints
 /// span, which is the choice a least-squares fit expects, and the two
 /// neighbouring levels are then measured exactly so the discrete pick is never
 /// worse than the projection. Sixteen blends per texel, as an exhaustive
 /// search would need, is what made packing cost ten times the decode.
-fn assign_indices(texels: &[[u8; 4]; 16], low: [u8; 4], high: [u8; 4]) -> [u32; 16] {
+fn assign_indices(texels: &[[u8; 4]; 16], low: [u8; 4], high: [u8; 4]) -> ([u32; 16], u64) {
     let mut direction = [0i32; 4];
     let mut length = 0i32;
     for channel in 0..4 {
@@ -171,12 +161,22 @@ fn assign_indices(texels: &[[u8; 4]; 16], low: [u8; 4], high: [u8; 4]) -> [u32; 
     }
     let mut indices = [0u32; 16];
     if length == 0 {
-        return indices;
+        let mut total = 0u64;
+        for texel in texels.iter() {
+            let mut err = 0u32;
+            for channel in 0..4 {
+                let d = low[channel] as i32 - texel[channel] as i32;
+                err += (d * d) as u32;
+            }
+            total += err as u64;
+        }
+        return (indices, total);
     }
     let levels = build_levels(low, high);
     // Scaling by a reciprocal keeps the one integer division per candidate
     // instead of one per texel, which was the bulk of the packing cost.
     let reciprocal = (((1u64 << 24) + (length as u64) / 2) / length as u64) as i64;
+    let mut total_error = 0u64;
     for (slot, texel) in indices.iter_mut().zip(texels.iter()) {
         let mut projection = 0i64;
         for channel in 0..4 {
@@ -187,16 +187,24 @@ fn assign_indices(texels: &[[u8; 4]; 16], low: [u8; 4], high: [u8; 4]) -> [u32; 
         let nearest = NEAREST_WEIGHT[scaled as usize] as u32;
         let mut best = nearest;
         let mut best_error = level_error(&levels, nearest, texel);
-        for candidate in nearest.saturating_sub(1)..=(nearest + 1).min(15) {
-            let error = level_error(&levels, candidate, texel);
+        if nearest > 0 {
+            let error = level_error(&levels, nearest - 1, texel);
             if error < best_error {
                 best_error = error;
-                best = candidate;
+                best = nearest - 1;
+            }
+        }
+        if nearest < 15 {
+            let error = level_error(&levels, nearest + 1, texel);
+            if error < best_error {
+                best_error = error;
+                best = nearest + 1;
             }
         }
         *slot = best;
+        total_error += best_error as u64;
     }
-    indices
+    (indices, total_error)
 }
 
 /// The p-bit of an endpoint: the parity that leaves the four channels closest
@@ -343,8 +351,7 @@ pub fn encode_block(rgba: &[u8]) -> [u8; 16] {
         // endpoint takes the parity that fits it best.
         let quantized_low = quantize_endpoint(start_low, best_parity(start_low));
         let quantized_high = quantize_endpoint(start_high, best_parity(start_high));
-        let indices = assign_indices(&texels, quantized_low, quantized_high);
-        let error = block_error(&texels, quantized_low, quantized_high, &indices);
+        let (indices, error) = assign_indices(&texels, quantized_low, quantized_high);
         if error < best_error {
             best_error = error;
             best_low = quantized_low;
@@ -359,8 +366,7 @@ pub fn encode_block(rgba: &[u8]) -> [u8; 16] {
         }
         let quantized_low = quantize_endpoint(fitted_low, best_parity(fitted_low));
         let quantized_high = quantize_endpoint(fitted_high, best_parity(fitted_high));
-        let indices = assign_indices(&texels, quantized_low, quantized_high);
-        let error = block_error(&texels, quantized_low, quantized_high, &indices);
+        let (indices, error) = assign_indices(&texels, quantized_low, quantized_high);
         if error < best_error {
             best_error = error;
             best_low = quantized_low;
@@ -382,21 +388,30 @@ pub fn encode_block(rgba: &[u8]) -> [u8; 16] {
     write_block(best_low, best_high, &best_indices)
 }
 
-/// Serializes one mode 6 block from its endpoints and indices.
+/// Serializes one mode 6 block directly into two 64-bit little-endian words.
+#[inline]
 fn write_block(low: [u8; 4], high: [u8; 4], indices: &[u32; 16]) -> [u8; 16] {
+    let lo = 0x40u64
+        | (((low[0] >> 1) as u64) << 7)
+        | (((high[0] >> 1) as u64) << 14)
+        | (((low[1] >> 1) as u64) << 21)
+        | (((high[1] >> 1) as u64) << 28)
+        | (((low[2] >> 1) as u64) << 35)
+        | (((high[2] >> 1) as u64) << 42)
+        | (((low[3] >> 1) as u64) << 49)
+        | (((high[3] >> 1) as u64) << 56)
+        | (((low[0] & 1) as u64) << 63);
+    let mut hi = ((high[0] & 1) as u64) | (((indices[0] & 0x7) as u64) << 1);
+    let mut shift = 4u32;
+    let mut i = 1usize;
+    while i < 16 {
+        hi |= ((indices[i] & 0xF) as u64) << shift;
+        shift += 4;
+        i += 1;
+    }
     let mut block = [0u8; 16];
-    let mut writer = BitWriter::new(&mut block);
-    writer.write(0x40, 7); // mode 6: six clear bits then the marker
-    for channel in 0..4 {
-        writer.write((low[channel] >> 1) as u32, 7);
-        writer.write((high[channel] >> 1) as u32, 7);
-    }
-    writer.write((low[0] & 1) as u32, 1);
-    writer.write((high[0] & 1) as u32, 1);
-    writer.write(indices[0] & 0x7, 3);
-    for index in indices.iter().skip(1) {
-        writer.write(*index, 4);
-    }
+    block[0..8].copy_from_slice(&lo.to_le_bytes());
+    block[8..16].copy_from_slice(&hi.to_le_bytes());
     block
 }
 

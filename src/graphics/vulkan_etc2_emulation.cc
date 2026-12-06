@@ -292,12 +292,19 @@ unsigned DecodeWorkerCount() {
   return count;
 }
 
-// Packing is compute bound, so the cap that keeps the decode off the memory
-// bus does not apply; twelve leaves the guest room while still spreading the
-// load of a single large mip over the machine.
+// Packing is compute bound; reserve 1-2 hardware threads for the guest's main
+// Lua and Vulkan render/submit threads on any core count.
 unsigned PackWorkerCount() {
-  static const unsigned count =
-      std::min(12U, std::max(1U, std::thread::hardware_concurrency()));
+  static const unsigned count = []() -> unsigned {
+    const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+    if (hw <= 2) {
+      return 1U;
+    }
+    if (hw <= 4) {
+      return hw - 1U;
+    }
+    return std::min(12U, hw - 2U);
+  }();
   return count;
 }
 

@@ -92,11 +92,25 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(MAPLEBLOX_NATIVE_OPT
+  "Enable host-native CPU optimization (-march=native, LTO, Rust target-cpu=native)"
+  OFF)
+
 # Per target, so vendored code keeps its own exception and warning flags.
 add_library(mocktail_compile_options INTERFACE)
 target_compile_options(mocktail_compile_options INTERFACE
   "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Wno-unused-parameter;-fno-exceptions;-g>"
 )
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(mocktail_compile_options INTERFACE
+    "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-fno-plt>"
+  )
+  if(MAPLEBLOX_NATIVE_OPT)
+    target_compile_options(mocktail_compile_options INTERFACE
+      "$<$<COMPILE_LANGUAGE:CXX>:-march=native;-flto=auto>"
+    )
+  endif()
+endif()
 
 function(mocktail_apply_compile_options target_name)
   target_link_libraries(${target_name} PRIVATE mocktail_compile_options)
@@ -360,11 +374,16 @@ add_library(Mocktail::Runtime ALIAS mocktail_runtime)
 # Mapleblox: the memory policy lives in Rust and links into the runtime as a
 # static archive. The C ABI is declared in texture_memory_policy.cc.
 find_program(MAPLEBLOX_CARGO_EXECUTABLE cargo REQUIRED)
+set(MAPLEBLOX_CARGO_ENV "")
+if(MAPLEBLOX_NATIVE_OPT)
+  set(MAPLEBLOX_CARGO_ENV RUSTFLAGS=-C\ target-cpu=native)
+endif()
 set(MAPLEBLOX_POLICY_MANIFEST "${CMAKE_SOURCE_DIR}/rust/policy/Cargo.toml")
 set(MAPLEBLOX_POLICY_ARCHIVE "${CMAKE_BINARY_DIR}/rust/libmapleblox_policy.a")
 add_custom_command(
   OUTPUT "${MAPLEBLOX_POLICY_ARCHIVE}"
-  COMMAND "${MAPLEBLOX_CARGO_EXECUTABLE}" build --release
+  COMMAND "${CMAKE_COMMAND}" -E env ${MAPLEBLOX_CARGO_ENV}
+          "${MAPLEBLOX_CARGO_EXECUTABLE}" build --release
           --manifest-path "${MAPLEBLOX_POLICY_MANIFEST}"
           --target-dir "${CMAKE_BINARY_DIR}/rust"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -381,16 +400,17 @@ set_target_properties(mapleblox_policy PROPERTIES
 add_dependencies(mapleblox_policy mapleblox_policy_build)
 target_link_libraries(mocktail_runtime PUBLIC mapleblox_policy)
 
-# Optional Rust ETC2 decoder. See docs/ETC2_RUST_REPLACEMENT.md: it replaces the
+# Rust ETC2 decoder. See docs/ETC2_RUST_REPLACEMENT.md: it replaces the
 # GPU-side emulation that injected command buffers into the guest's submits and
 # rewrote its barriers, which is what left the render fence unsignalled.
-option(MAPLEBLOX_RUST_ETC2 "Build and link the Rust ETC2 decoder" OFF)
+option(MAPLEBLOX_RUST_ETC2 "Build and link the Rust ETC2 decoder" ON)
 if(MAPLEBLOX_RUST_ETC2)
   set(MAPLEBLOX_ETC2_MANIFEST "${CMAKE_SOURCE_DIR}/rust/etc2/Cargo.toml")
   set(MAPLEBLOX_ETC2_ARCHIVE "${CMAKE_BINARY_DIR}/rust/libmapleblox_etc2.a")
   add_custom_command(
     OUTPUT "${MAPLEBLOX_ETC2_ARCHIVE}"
-    COMMAND "${MAPLEBLOX_CARGO_EXECUTABLE}" build --release
+    COMMAND "${CMAKE_COMMAND}" -E env ${MAPLEBLOX_CARGO_ENV}
+            "${MAPLEBLOX_CARGO_EXECUTABLE}" build --release
             --manifest-path "${MAPLEBLOX_ETC2_MANIFEST}"
             --target-dir "${CMAKE_BINARY_DIR}/rust-etc2"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -398,6 +418,7 @@ if(MAPLEBLOX_RUST_ETC2)
             "${MAPLEBLOX_ETC2_ARCHIVE}"
     DEPENDS "${MAPLEBLOX_ETC2_MANIFEST}"
             "${CMAKE_SOURCE_DIR}/rust/etc2/src/lib.rs"
+            "${CMAKE_SOURCE_DIR}/rust/etc2/src/bc7.rs"
     COMMENT "Building the Mapleblox Rust ETC2 decoder"
     VERBATIM)
   add_custom_target(mapleblox_etc2_build DEPENDS "${MAPLEBLOX_ETC2_ARCHIVE}")
@@ -413,7 +434,8 @@ endif()
 # a live benchmark of the running client.
 add_custom_command(
   OUTPUT "${CMAKE_BINARY_DIR}/rust/release/mapleblox-tool"
-  COMMAND "${MAPLEBLOX_CARGO_EXECUTABLE}" build --release
+  COMMAND "${CMAKE_COMMAND}" -E env ${MAPLEBLOX_CARGO_ENV}
+          "${MAPLEBLOX_CARGO_EXECUTABLE}" build --release
           --manifest-path "${CMAKE_SOURCE_DIR}/rust/tool/Cargo.toml"
           --target-dir "${CMAKE_BINARY_DIR}/rust"
   DEPENDS "${CMAKE_SOURCE_DIR}/rust/tool/Cargo.toml"
@@ -890,6 +912,10 @@ target_link_libraries(mocktail PRIVATE
 target_link_options(mocktail PRIVATE
   -Wl,--export-dynamic
 )
+if(MAPLEBLOX_NATIVE_OPT AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(mocktail PRIVATE -flto=auto)
+  target_link_options(stub_vulkan PRIVATE -flto=auto)
+endif()
 
 # Native FreeBSD helper for Linuxulator's unsupported DF socket option.
 # The helper is x86-64 assembly; other host architectures have nothing to

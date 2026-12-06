@@ -581,6 +581,8 @@ bool ApplyGraphicsLaunchPolicy(RuntimeConfig* runtime_config,
       icd.vendor == kPciVendorAmd || icd.vendor == kPciVendorIntel;
   return SetDefault("MOCKTAIL_CLIENT_SETTINGS_OVERRIDES_JSON",
                     kVulkanClientSettingsOverrides, error) &&
+         SetDefault("MOCKTAIL_ETC2_RUST_DECODE", "1", error) &&
+         SetDefault("MOCKTAIL_SUBALLOCATE_MEMORY", "1", error) &&
          (!intel ||
           SetDefault("ANV_SYS_MEM_LIMIT", AnvSysMemLimitPercent(), error)) &&
          (config.present_mode() != "auto" ||

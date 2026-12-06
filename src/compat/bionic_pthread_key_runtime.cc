@@ -13,7 +13,7 @@ namespace {
 constexpr uint64_t kSequenceInUseBit = 1;
 constexpr int kBionicDestructorIterations = 4;
 
-struct KeySlot {
+struct alignas(64) KeySlot {
   std::atomic<uint64_t> sequence{0};
   std::atomic<BionicPthreadKeyDestructor> destructor{nullptr};
 };
@@ -189,8 +189,14 @@ RuntimeState& State() noexcept { return *g_runtime_state; }
 // in every getspecific invocation, even after the thread has been initialized.
 // Roblox calls getspecific from its scheduler and HttpClient inner loops, so
 // register cleanup only on the first setspecific call instead.
-thread_local ThreadKeyData g_thread_key_data;
-thread_local ThreadKeyCleanup g_thread_key_cleanup;
+#if defined(__GNUC__) && !defined(__ANDROID__)
+#define MOCKTAIL_INITIAL_EXEC_TLS [[gnu::tls_model("initial-exec")]]
+#else
+#define MOCKTAIL_INITIAL_EXEC_TLS
+#endif
+MOCKTAIL_INITIAL_EXEC_TLS thread_local ThreadKeyData g_thread_key_data;
+MOCKTAIL_INITIAL_EXEC_TLS thread_local ThreadKeyCleanup g_thread_key_cleanup;
+#undef MOCKTAIL_INITIAL_EXEC_TLS
 
 void* GetSpecificForCurrentThread(pthread_key_t key) noexcept {
   return State().Get(key, &g_thread_key_data);

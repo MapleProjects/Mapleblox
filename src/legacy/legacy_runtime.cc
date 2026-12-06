@@ -692,6 +692,8 @@ void ApplyRuntimeDefaults() {
   SetEnvDefault("MOCKTAIL_IGNORE_WINDOW_CLOSE", "0");
   SetEnvDefault("MOCKTAIL_WIN_TITLE", "Roblox");
   SetEnvDefault("MOCKTAIL_GRAPHICS_BACKEND", "direct-vulkan");
+  SetEnvDefault("MOCKTAIL_ETC2_RUST_DECODE", "1");
+  SetEnvDefault("MOCKTAIL_SUBALLOCATE_MEMORY", "1");
   SetEnvDefault("MOCKTAIL_REQUIRE_REAL_GRAPHICS", "0");
 }
 

@@ -4,6 +4,8 @@
 #include <array>
 #include <cstring>
 #include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
 #endif
@@ -12,6 +14,7 @@
 #include <condition_variable>
 #include <limits>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "mocktail/graphics/etc2_rust_decoder.h"
@@ -454,7 +457,24 @@ class DecodePool {
     return nullptr;
   }
 
+  static void ConfigureWorkerScheduling() {
+    // Only deprioritize background decode workers on hosts with >4 logical
+    // CPUs so interactive main/render threads keep priority without starving
+    // small 2-4 thread systems.
+    if (std::thread::hardware_concurrency() <= 4) {
+      return;
+    }
+#if defined(SCHED_BATCH)
+    struct sched_param param {};
+    if (sched_setscheduler(0, SCHED_BATCH, &param) == 0) {
+      return;
+    }
+#endif
+    (void)setpriority(PRIO_PROCESS, 0, 5);
+  }
+
   void WorkerLoop() {
+    ConfigureWorkerScheduling();
     for (;;) {
       void (*run)(void*) = nullptr;
       void* context = nullptr;
