@@ -59,7 +59,7 @@ pkgver() {
   cd mapleblox
 
   local version
-  version="$(git describe --tags --abbrev=0 --match='v[0-9]*' 2>/dev/null)"
+  version="$(git tag --list 'v[0-9]*' --merged HEAD --sort=-v:refname | head -n1)"
   version="${version#v}"
   printf '%s.r%s.g%s' \
     "${version:-0.0.0}" \
