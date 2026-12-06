@@ -12,6 +12,7 @@
 #include "jnivm/jnivm.h"
 #include "runtime/external_launch_broker.h"
 #include "runtime/roblox_launch_uri.h"
+#include "runtime/roblox_lua_app_restart.h"
 #include "runtime/webview_helper_launcher.h"
 #include "window/window.h"
 
@@ -1403,6 +1404,9 @@ void RobloxExperienceComposition::NotifyLuaAppDidReturn() {
 Status RobloxExperienceComposition::DrainLaunchRequests() {
   Status completed_result = Status::Ok();
   if (launch_worker_.joinable()) {
+    std::optional<GameSurface> deferred_surface;
+    uint64_t launch_generation = 0;
+    std::shared_ptr<RobloxFreshGameLaunchController> launch_controller;
     const OwnedPthreadWaitResult wait = launch_worker_.WaitFor(0, 1);
     if (wait.status == OwnedPthreadWaitStatus::kTimedOut)
       return Status::Ok();
@@ -1416,6 +1420,10 @@ Status RobloxExperienceComposition::DrainLaunchRequests() {
       launch_in_progress_ = false;
       if (active_launch_ != nullptr) {
         completed_result = active_launch_->result;
+        launch_generation = active_launch_->context.game_surface.generation;
+        deferred_surface = std::exchange(surface_changed_during_launch_,
+                                         std::nullopt);
+        launch_controller = controller_;
         game_active_ = completed_result.ok();
         window::SetGameSessionActive(game_active_);
         active_game_canonical_json_ =
@@ -1428,6 +1436,11 @@ Status RobloxExperienceComposition::DrainLaunchRequests() {
         presence_request_.reset();
         playing_presence_published_ = false;
       }
+    }
+    if (deferred_surface.has_value()) {
+      ApplySurfaceChangedDuringLaunch(*deferred_surface, launch_generation,
+                                      completed_result.ok(),
+                                      launch_controller);
     }
     if (!completed_result.ok()) {
       NotifyPresence(RobloxExperiencePresencePhase::kBrowsing, nullptr);
@@ -1677,6 +1690,11 @@ GameSessionUpdateResult RobloxExperienceComposition::SurfaceChanged(
     std::lock_guard<std::mutex> lock(mutex_);
     controller = controller_;
     forward = game_active_;
+    if (!forward && (launch_in_progress_ || active_launch_ != nullptr)) {
+      readiness_.surface = surface;
+      surface_changed_during_launch_ = surface;
+      return AcceptedLuaAppSurface("surface kept for the game being launched");
+    }
     recreate_lua_app = !forward && lua_app_surface_recreation_pending_;
   }
   GameSessionUpdateResult result =
@@ -1698,6 +1716,28 @@ GameSessionUpdateResult RobloxExperienceComposition::SurfaceChanged(
     }
   }
   return result;
+}
+
+void RobloxExperienceComposition::ApplySurfaceChangedDuringLaunch(
+    const GameSurface& surface, uint64_t launch_generation, bool game_started,
+    const std::shared_ptr<RobloxFreshGameLaunchController>& controller) {
+  std::lock_guard<std::mutex> operation_lock(surface_operation_mutex_);
+  if (!game_started) {
+    (void)RebindLuaAppSurface(surface);
+    return;
+  }
+  if (controller == nullptr) {
+    return;
+  }
+  if (surface.generation != launch_generation) {
+    (void)controller->SurfaceCreated(surface.generation);
+  }
+  const GameSessionUpdateResult result = controller->RebindSurface(surface);
+  std::fprintf(stderr,
+               "  [surface] game got the surface from its launch generation=%llu "
+               "pixels=%ux%u ok=%d\n",
+               static_cast<unsigned long long>(surface.generation),
+               surface.width, surface.height, result.ok() ? 1 : 0);
 }
 
 GameSessionUpdateResult RobloxExperienceComposition::SurfaceDestroyed(
@@ -2007,9 +2047,9 @@ Status RobloxExperienceComposition::BuildLaunchObjects(
                              ? surface.dpi_scale
                              : surface_config_.dpi_scale) &&
         SetField<jint>(env, params_local, params_class, "viewportWidthMm", "I",
-                       surface_config_.viewport_width_mm) &&
+                       surface_config_.ViewportMillimeters().width) &&
         SetField<jint>(env, params_local, params_class, "viewportHeightMm", "I",
-                       surface_config_.viewport_height_mm) &&
+                       surface_config_.ViewportMillimeters().height) &&
         SetField<jboolean>(
             env, params_local, params_class, "isTouchDevice", "Z",
             surface_config_.is_touch_device ? JNI_TRUE : JNI_FALSE) &&
@@ -2162,38 +2202,14 @@ Status RobloxExperienceComposition::RestartLuaAppSurface(
                                activity, &start_app_params);
   }
 
-  jstring stop_reason = nullptr;
-  jstring start_reason = nullptr;
   if (status.ok()) {
-    stop_reason = env->NewStringUTF("ASMA.stop");
-    start_reason = env->NewStringUTF("ASMA.start");
-    if (stop_reason == nullptr || start_reason == nullptr) {
-      status = Unavailable("could not allocate ASMA surface lifecycle reason");
-    }
-  }
-  if (status.ok()) {
-    game_symbols_.pause_app(env, native_gl_class);
-    status = CheckJni(env, "pause LuaApp for surface recreation");
-  }
-  if (status.ok()) {
-    game_symbols_.set_task_scheduler_background_mode(env, native_gl_class,
-                                                     JNI_TRUE, stop_reason);
-    status = CheckJni(env, "background LuaApp for surface recreation");
-  }
-  if (status.ok()) {
-    game_symbols_.set_task_scheduler_background_mode(env, native_gl_class,
-                                                     JNI_FALSE, start_reason);
-    status = CheckJni(env, "foreground LuaApp for surface recreation");
-  }
-  if (status.ok()) {
-    game_symbols_.start_app(env, native_gl_class, start_app_params);
-    status = CheckJni(env, "restart LuaApp with recreated surface");
+    status = RestartLuaApp(env, native_gl_class,
+                           {game_symbols_.pause_app,
+                            game_symbols_.set_task_scheduler_background_mode,
+                            game_symbols_.start_app},
+                           start_app_params);
   }
 
-  if (start_reason != nullptr)
-    env->DeleteLocalRef(start_reason);
-  if (stop_reason != nullptr)
-    env->DeleteLocalRef(stop_reason);
   if (start_app_params != nullptr)
     env->DeleteLocalRef(start_app_params);
   if (platform_params != nullptr)

@@ -53,6 +53,75 @@
     <binary>mocktail</binary>
   </provides>
   <releases>
+    <release version="0.6.0" date="2026-12-04">
+      <description>
+        <ul>
+          <li>Early plugin support: sandboxed JavaScript plugins that run only with the permissions you give them.</li>
+          <li>Discord can show your activity as Roblox's own app, and more settings apply while Roblox runs.</li>
+          <li>Voice chat connects again, and the audio device menu is back, on Roblox 2.749.</li>
+          <li>Icons no longer stay blank after moving quickly through the app.</li>
+          <li>Crash reports are complete more often.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.5.7" date="2026-12-02">
+      <description>
+        <ul>
+          <li>Nightcap updates itself. The AppImage installs new releases on its own, and other installs show the command that updates them.</li>
+          <li>Settings has an About page and a dark theme.</li>
+          <li>When Roblox needs a newer Nightcap to join games, Nightcap asks to update before starting.</li>
+          <li>Joining a game with Vulkan on NVIDIA under Wayland no longer crashes when the window resizes.</li>
+          <li>Resizing the window while a game loads no longer sends you back to the home screen.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.5.6" date="2026-12-01">
+      <description>
+        <ul>
+          <li>Joining a game or resizing the window no longer freezes on NVIDIA laptops where the driver is slow to replace a swapchain.</li>
+          <li>On AMD and Intel, Nightcap picks a working GPU driver, and starts with OpenGL when there is no Vulkan GPU.</li>
+          <li>ARM64 runs the same Roblox version as x86-64.</li>
+          <li>Text in Roblox's search bar is visible again, blocking players works, and games sized by screen size get the right layout.</li>
+          <li>Fixes for FreeBSD downloads, sound and compositing.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.5.5" date="2026-11-27">
+      <description>
+        <ul>
+          <li>Multithreaded rendering uses less GPU in terrain-heavy games.</li>
+          <li>Leaving or rejoining a game no longer freezes the screen for about 12 seconds on NVIDIA.</li>
+          <li>Mic audio in voice chat is smooth again, and sound device changes no longer stall the game.</li>
+          <li>Fixes for startup hangs on slow disks, a stalled terminal, and Discord status on quit.</li>
+          <li>The error dialog shows what went wrong, and the app icon is updated.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.5.4" date="2026-11-22">
+      <description>
+        <ul>
+          <li>Runs Roblox 2.748, new installs start on it, and the cursor settings work on it.</li>
+          <li>Settings can pick custom cursors and sounds, and set the present mode and stick deadzone.</li>
+          <li>Controller sticks respond from 5% of their travel instead of 20%.</li>
+          <li>On X11 the pointer stays in the window during a right-click camera drag.</li>
+          <li>Fixes for Wayland freezes, the captcha, the join freeze, numpad slash and Switch buttons.</li>
+          <li>The game world is no longer slightly blurry.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.5.3" date="2026-11-17">
+      <description>
+        <ul>
+          <li>Fixes a crash on Arch when libplacebo updates, and the crash when closing the game.</li>
+          <li>Vulkan no longer sits on a black window on first launch.</li>
+          <li>Cursor no longer gets lost with games that lock the mouse in place.</li>
+          <li>Custom sun and moon, and stats menu text with a custom font, show again.</li>
+          <li>Captcha frames load in the sign-in window.</li>
+          <li>Startup no longer hangs when another Nightcap holds the update lock.</li>
+          <li>The AppImage offers an app menu entry.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.2" date="2026-11-12">
       <description>
         <ul>

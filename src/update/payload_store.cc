@@ -1,5 +1,6 @@
 #include "update/payload_store.h"
 
+#include "update/file_lock.h"
 #include "update/state_file.h"
 
 #define JSON_NOEXCEPTION 1
@@ -43,8 +44,11 @@ class StoreLock final {
     }
     descriptor_ = open((root / ".payload-store.lock").c_str(),
                        O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (descriptor_ < 0 || flock(descriptor_, LOCK_EX) != 0) {
-      *error = "cannot lock payload store";
+    std::string lock_error = "cannot open payload store lock";
+    if (descriptor_ < 0 ||
+        !LockExclusiveWithin(descriptor_, std::chrono::seconds(30),
+                             "payload store lock", &lock_error)) {
+      *error = lock_error;
       if (descriptor_ >= 0) close(descriptor_);
       descriptor_ = -1;
     }
@@ -217,6 +221,7 @@ bool SamePayloadContent(const PayloadMetadata& left,
   return left.library_sha256 == right.library_sha256 &&
          left.base_apk_sha256 == right.base_apk_sha256 &&
          left.split_apk_sha256 == right.split_apk_sha256 &&
+         left.webrtc_library_sha256 == right.webrtc_library_sha256 &&
          left.asset_tree_sha256 == right.asset_tree_sha256 &&
          left.asset_file_count == right.asset_file_count;
 }
@@ -922,6 +927,19 @@ PayloadStoreResult PayloadStore::VerifyCurrent(
     if (result.error.empty())
       result.error = "current payload library hash mismatch";
     return result;
+  }
+  if (!payload.metadata.webrtc_library_sha256.empty()) {
+    const std::filesystem::path webrtc =
+        result.payload_directory / "librobloxwebrtc.so";
+    const std::string webrtc_sha256 = compat::RememberedFileDigest(
+        digest_record_directory, webrtc,
+        [&] { return HashRegularFile(webrtc, &result.error); });
+    if (!result.error.empty() ||
+        webrtc_sha256 != payload.metadata.webrtc_library_sha256) {
+      if (result.error.empty())
+        result.error = "current payload librobloxwebrtc.so hash mismatch";
+      return result;
+    }
   }
   std::string support_error;
   if (ExactSupported(compatibility_manifest_, payload.metadata,

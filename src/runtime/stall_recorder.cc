@@ -425,3 +425,9 @@ void RecordFramePresented(std::uint64_t monotonic_ns,
 
 }  // namespace runtime
 }  // namespace mocktail
+
+extern "C" __attribute__((visibility("default"))) void
+mapleblox_record_graphics_event(const char* category, const char* detail,
+                                    double duration_ms) noexcept {
+  mocktail::runtime::RecordGraphicsEvent(category, detail, duration_ms);
+}

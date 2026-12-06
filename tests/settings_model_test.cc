@@ -15,6 +15,7 @@
 #include "runtime/environment.h"
 #include "runtime/runtime_config_file.h"
 #include "services/client_settings_service.h"
+#include "ui/sound_slots.h"
 #include "update/update_config.h"
 
 namespace mocktail {
@@ -116,9 +117,10 @@ TEST_F(SettingsModelTest, PagesListEverySettingOnce) {
     }
   }
   EXPECT_EQ(titles, (std::vector<std::string_view>{
-                        "Graphics", "Input", "Appearance", "Files",
+                        "Graphics", "Input", "Appearance", "Sounds", "Files",
                         "Performance", "Audio",
-                        "Network", "Discord", "Fleasion", "Advanced"}));
+                        "Network", "Discord", "Fleasion", "Plugins", "Advanced",
+                        "About"}));
 }
 
 TEST_F(SettingsModelTest, OnlyTextureCompressionAsksBeforeItIsTurnedOff) {
@@ -159,7 +161,8 @@ TEST_F(SettingsModelTest, EveryConfigKeyHasARow) {
            "device.keyboard", "runtime.headless", "runtime.roblox_library",
            "auth.use_libsecret",
            "appearance.theme", "graphics.backend", "graphics.frame_rate_limit",
-           "graphics.vsync", "graphics.texture_compression",
+           "graphics.vsync", "graphics.present_mode",
+           "graphics.texture_compression",
            "graphics.smooth_texture_loading",
            "assets.overlay", "assets.texture_overrides",
            "performance.multithreaded_rendering",
@@ -168,6 +171,7 @@ TEST_F(SettingsModelTest, EveryConfigKeyHasARow) {
            "audio.output_device", "audio.input_device",
            "window.width", "window.height", "window.title", "window.high_dpi",
            "input.raw_mouse", "input.system_cursor", "input.hardware_cursor",
+           "input.controller_deadzone",
            "overlay.location", "overlay.location_offset", "overlay.fps",
            "overlay.ping", "overlay.position",
            "network.use_system_proxy", "network.proxy_scheme",
@@ -180,6 +184,7 @@ TEST_F(SettingsModelTest, EveryConfigKeyHasARow) {
            "integrations.discord_rpc.enabled",
            "integrations.discord_rpc.show_place_name",
            "integrations.discord_rpc.show_elapsed_time",
+           "integrations.discord_rpc.app",
            "integrations.discord_rpc.application_id",
            "integrations.discord_rpc.join.enabled",
            "integrations.discord_rpc.join.public_servers_only",
@@ -194,7 +199,7 @@ TEST_F(SettingsModelTest, EveryConfigKeyHasARow) {
            "integrations.discord_rpc.images.large_text",
            "integrations.discord_rpc.images.small",
            "integrations.discord_rpc.images.small_text", "updates.automatic",
-           "updates.source", "updates.launch_after_update"}) {
+           "updates.source", "updates.nightcap"}) {
     keys.emplace_back(key, key);
   }
   for (const auto& [key, row] : keys) {
@@ -214,7 +219,7 @@ TEST_F(SettingsModelTest, PagesOfOneSectionAreNextToEachOther) {
 }
 
 TEST_F(SettingsModelTest, TheAdvancedPageOpensTheConfigFolder) {
-  const SettingsPage& advanced = SettingsPages().back();
+  const SettingsPage& advanced = SettingsPages()[SettingsPages().size() - 2];
   ASSERT_EQ(advanced.name, "advanced");
   const Setting& folder = Find("config_folder");
   EXPECT_EQ(folder.kind, SettingKind::kFolder);
@@ -227,9 +232,13 @@ TEST_F(SettingsModelTest, TheCustomizeSectionHoldsAppearanceAndFiles) {
     if (page.section == "Customize") customize.push_back(page.name);
   }
   EXPECT_EQ(customize,
-            (std::vector<std::string_view>{"appearance", "files"}));
+            (std::vector<std::string_view>{"appearance", "sounds", "files"}));
+  for (const SoundSlot slot : kSoundSlots) {
+    EXPECT_EQ(Find(SoundSlotKey(slot)).kind, SettingKind::kSound);
+  }
   EXPECT_EQ(Find("sky").kind, SettingKind::kSky);
   EXPECT_EQ(Find("font").kind, SettingKind::kFont);
+  EXPECT_EQ(Find("cursor").kind, SettingKind::kCursor);
   for (const std::string_view key :
        {"assets.overlay", "assets.texture_overrides"}) {
     EXPECT_EQ(Find(key).kind, SettingKind::kToggle) << key;
@@ -249,13 +258,51 @@ TEST_F(SettingsModelTest, TheSkyIsGreyedOutWhileCustomAssetsAreOff) {
   ASSERT_TRUE(document.Set("assets.overlay", "false", &error)) << error;
   EXPECT_FALSE(document.IsActive("sky"));
   EXPECT_FALSE(document.IsActive("font"));
+  EXPECT_FALSE(document.IsActive("cursor"));
+  EXPECT_FALSE(document.IsActive("sound_death"));
   const runtime::RuntimeConfigLoadResult loaded = LoadFile();
   ASSERT_TRUE(loaded) << loaded.error;
   EXPECT_FALSE(loaded.config.asset_overlay());
 }
 
+TEST_F(SettingsModelTest, CursorsAreGreyedOutWhileTheSystemCursorIsOn) {
+  SettingsDocument document(file_);
+  std::string error;
+  ASSERT_TRUE(document.Load(&error)) << error;
+  EXPECT_TRUE(document.IsActive("cursor"));
+  ASSERT_TRUE(document.Set("input.system_cursor", "true", &error)) << error;
+  EXPECT_FALSE(document.IsActive("cursor"));
+  EXPECT_TRUE(document.IsActive("font"));
+}
+
+const SettingsPage& PageNamed(std::string_view name) {
+  for (const SettingsPage& page : SettingsPages()) {
+    if (page.name == name) return page;
+  }
+  ADD_FAILURE() << "no page " << name;
+  return SettingsPages().front();
+}
+
+TEST_F(SettingsModelTest, TheLastPageIsAboutWithNightcapsOwnUpdates) {
+  const SettingsPage& about = SettingsPages().back();
+  EXPECT_EQ(about.name, "about");
+  EXPECT_EQ(about.section, "Other");
+  ASSERT_FALSE(about.groups.empty());
+  const auto& settings = about.groups.front().settings;
+  ASSERT_EQ(settings.size(), 2u);
+  EXPECT_EQ(&settings[0], &Find("nightcap_release"));
+  EXPECT_EQ(settings[0].kind, SettingKind::kNightcapRelease);
+  EXPECT_EQ(&settings[1], &Find("updates.nightcap"));
+  for (const SettingsGroup& group : PageNamed("advanced").groups) {
+    for (const Setting& setting : group.settings) {
+      EXPECT_NE(setting.key, "updates.nightcap");
+      EXPECT_NE(setting.key, "nightcap_release");
+    }
+  }
+}
+
 TEST_F(SettingsModelTest, TheAdvancedPageClearsTheRobloxCache) {
-  const SettingsPage& advanced = SettingsPages().back();
+  const SettingsPage& advanced = PageNamed("advanced");
   const Setting& cache = Find("roblox_cache");
   EXPECT_EQ(cache.kind, SettingKind::kCache);
   bool on_advanced = false;
@@ -890,6 +937,49 @@ TEST_F(SettingsModelTest, ChoiceIndexMapsDefaultsAndOtherSpellings) {
   const Setting& vsync = Find("graphics.vsync");
   EXPECT_EQ(ChoiceIndex(vsync, ""), 0u);
   EXPECT_EQ(ChoiceIndex(vsync, "off"), 3u);
+
+  const Setting& present_mode = Find("graphics.present_mode");
+  EXPECT_EQ(ChoiceIndex(present_mode, ""), 0u);
+  EXPECT_EQ(ChoiceIndex(present_mode, "auto"), 0u);
+  EXPECT_EQ(ChoiceIndex(present_mode, "fifo"), 1u);
+  EXPECT_EQ(ChoiceIndex(present_mode, "mailbox"), 2u);
+  EXPECT_EQ(ChoiceIndex(present_mode, "immediate"), 3u);
+  EXPECT_EQ(ChoiceIndex(present_mode, "relaxed"), kNoChoice);
+}
+
+TEST_F(SettingsModelTest, PresentModeDefaultNamesTheModeVsyncPicks) {
+  EXPECT_EQ(PresentModeDefaultLabel("off", ""), "Default (Immediate)");
+  EXPECT_EQ(PresentModeDefaultLabel("0", "60"), "Default (Immediate)");
+  EXPECT_EQ(PresentModeDefaultLabel("", "unlimited"), "Default (Immediate)");
+  EXPECT_EQ(PresentModeDefaultLabel("auto", "unlimited"),
+            "Default (Immediate)");
+  EXPECT_EQ(PresentModeDefaultLabel("", ""), "Default (VSync)");
+  EXPECT_EQ(PresentModeDefaultLabel("auto", "display"), "Default (VSync)");
+  EXPECT_EQ(PresentModeDefaultLabel("on", "unlimited"), "Default (VSync)");
+}
+
+TEST_F(SettingsModelTest, PresentModeIsGreyedOutOnOpenGl) {
+  SettingsDocument document(file_);
+  std::string error;
+  ASSERT_TRUE(document.Load(&error)) << error;
+  EXPECT_TRUE(document.IsActive("graphics.present_mode"));
+  ASSERT_TRUE(document.Set("graphics.backend", "opengl", &error)) << error;
+  EXPECT_FALSE(document.IsActive("graphics.present_mode"));
+  ASSERT_TRUE(document.Set("graphics.backend", "angle-vulkan", &error))
+      << error;
+  EXPECT_TRUE(document.IsActive("graphics.present_mode"));
+}
+
+TEST_F(SettingsModelTest, DocumentNamesTheDefaultPresentMode) {
+  SettingsDocument document(file_);
+  std::string error;
+  ASSERT_TRUE(document.Load(&error)) << error;
+  const Setting& present_mode = Find("graphics.present_mode");
+  ASSERT_TRUE(document.Set("graphics.vsync", "off", &error)) << error;
+  EXPECT_EQ(document.DefaultChoiceLabel(present_mode), "Default (Immediate)");
+  ASSERT_TRUE(document.Set("graphics.vsync", "on", &error)) << error;
+  EXPECT_EQ(document.DefaultChoiceLabel(present_mode), "Default (VSync)");
+  EXPECT_EQ(document.DefaultChoiceLabel(Find("graphics.backend")), "");
 }
 
 TEST_F(SettingsModelTest, ToggleStateUsesTheDefaultWhenUnset) {
@@ -1054,6 +1144,21 @@ TEST_F(SettingsModelTest, DesktopDrawnGameCursorIsUnderMore) {
   EXPECT_EQ(mouse.settings[3].title, "Desktop-drawn game cursor");
 }
 
+TEST_F(SettingsModelTest, ControllerDeadzoneIsAPercentThatCanBeOff) {
+  const Setting& deadzone = Find("input.controller_deadzone");
+  EXPECT_EQ(deadzone.kind, SettingKind::kNumber);
+  EXPECT_EQ(deadzone.default_value, "5");
+  EXPECT_EQ(deadzone.minimum, 0);
+  EXPECT_EQ(deadzone.maximum, runtime::kMaximumControllerDeadzone);
+  EXPECT_EQ(deadzone.zero_label, "Off");
+  SettingsDocument document(file_);
+  std::string error;
+  ASSERT_TRUE(document.Load(&error)) << error;
+  ASSERT_TRUE(document.Set("input.controller_deadzone", "0", &error))
+      << error;
+  EXPECT_EQ(document.Value("input.controller_deadzone"), "0");
+}
+
 TEST_F(SettingsModelTest, MoreRowsSitInsideTheirGroup) {
   for (const SettingsPage& page : SettingsPages()) {
     for (const SettingsGroup& group : page.groups) {
@@ -1092,7 +1197,7 @@ TEST_F(SettingsModelTest, LocationAndPerformanceOverlayAreSeparateGroups) {
   EXPECT_EQ(performance->settings[2].key, "overlay.position");
 }
 
-TEST_F(SettingsModelTest, OnlyOverlaySettingsApplyWithoutARestart) {
+TEST_F(SettingsModelTest, MarksTheSettingsThatApplyWithoutARestart) {
   std::set<std::string_view> live;
   for (const SettingsPage& page : SettingsPages()) {
     for (const SettingsGroup& group : page.groups) {
@@ -1105,7 +1210,27 @@ TEST_F(SettingsModelTest, OnlyOverlaySettingsApplyWithoutARestart) {
   }
   EXPECT_EQ(live, (std::set<std::string_view>{
                       "overlay.location", "overlay.location_offset",
-                      "overlay.fps", "overlay.ping", "overlay.position"}));
+                      "overlay.fps", "overlay.ping", "overlay.position",
+                      "window.title", "input.raw_mouse",
+                      "input.controller_deadzone",
+                      "performance.memory_limit_mb", "audio.output_device",
+                      "integrations.discord_rpc.show_place_name",
+                      "integrations.discord_rpc.show_elapsed_time",
+                      "integrations.discord_rpc.app",
+                      "integrations.discord_rpc.application_id",
+                      "integrations.discord_rpc.join.enabled",
+                      "integrations.discord_rpc.join.public_servers_only",
+                      "integrations.discord_rpc.join.button_label",
+                      "integrations.discord_rpc.text.title",
+                      "integrations.discord_rpc.text.playing",
+                      "integrations.discord_rpc.text.state",
+                      "integrations.discord_rpc.text.browsing",
+                      "integrations.discord_rpc.text.joining",
+                      "integrations.discord_rpc.text.unknown_place",
+                      "integrations.discord_rpc.images.large",
+                      "integrations.discord_rpc.images.large_text",
+                      "integrations.discord_rpc.images.small",
+                      "integrations.discord_rpc.images.small_text"}));
 }
 
 TEST_F(SettingsModelTest, LocationSwitchReadsTheOldServerInfoKey) {
@@ -1241,8 +1366,6 @@ TEST_F(SettingsModelTest, TheNewRowsReachTheLoadedConfig) {
                                "123456789012345678", &error))
       << error;
   ASSERT_TRUE(document.Set("updates.source", "auto", &error)) << error;
-  ASSERT_TRUE(document.Set("updates.launch_after_update", "true", &error))
-      << error;
 
   const runtime::RuntimeConfigLoadResult loaded = LoadFile();
   ASSERT_TRUE(loaded) << loaded.error;
@@ -1255,7 +1378,6 @@ TEST_F(SettingsModelTest, TheNewRowsReachTheLoadedConfig) {
   const update::UpdateConfigResult updates = update::LoadUpdateConfig(file_);
   ASSERT_TRUE(updates) << updates.error;
   EXPECT_EQ(updates.config.source, "auto");
-  EXPECT_TRUE(updates.config.launch_after_update);
 }
 
 // A value for `setting` other than its default, or nothing when the row
@@ -1288,8 +1410,11 @@ std::optional<std::string> ChangedSample(const Setting& setting) {
     case SettingKind::kEditor:
     case SettingKind::kFolder:
     case SettingKind::kCache:
+    case SettingKind::kNightcapRelease:
     case SettingKind::kSky:
     case SettingKind::kFont:
+    case SettingKind::kCursor:
+    case SettingKind::kSound:
       return std::nullopt;
   }
   return std::nullopt;

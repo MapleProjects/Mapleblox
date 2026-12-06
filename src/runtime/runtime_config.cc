@@ -225,6 +225,17 @@ std::optional<int> ParseOverlayLocationOffset(std::string_view value) {
   return parsed;
 }
 
+std::optional<int> ParseControllerDeadzone(std::string_view value) {
+  int parsed = 0;
+  const char* end = value.data() + value.size();
+  const auto result = std::from_chars(value.data(), end, parsed);
+  if (result.ec != std::errc() || result.ptr != end || parsed < 0 ||
+      parsed > kMaximumControllerDeadzone) {
+    return std::nullopt;
+  }
+  return parsed;
+}
+
 std::string_view OverlayPositionName(OverlayPosition position) {
   for (const auto& [candidate, name] : kOverlayPositions) {
     if (candidate == position) {
@@ -390,6 +401,12 @@ RuntimeConfig RuntimeConfig::FromEnvironment(const Environment& environment) {
       hardware_cursor.has_value()) {
     config.input_capabilities_.hardware_cursor = *hardware_cursor;
   }
+  if (const auto deadzone = environment.Get("MOCKTAIL_CONTROLLER_DEADZONE");
+      deadzone.has_value()) {
+    config.input_capabilities_.controller_deadzone =
+        ParseControllerDeadzone(*deadzone).value_or(
+            config.input_capabilities_.controller_deadzone);
+  }
   bool customized_device = false;
   config.device_profile_valid_ =
       config.device_profile_valid_ &&
@@ -517,8 +534,16 @@ RuntimeConfig RuntimeConfig::FromEnvironment(const Environment& environment) {
   config.discord_rpc_.join_button_label = environment.GetOr(
       "MOCKTAIL_DISCORD_RPC_JOIN_BUTTON_LABEL",
       config.discord_rpc_.join_button_label);
-  config.discord_rpc_.application_id = environment.GetOr(
+  // An ID of your own wins over the app picked; the bundled one saved by hand
+  // does not count as your own.
+  const std::string app = environment.GetOr("MOCKTAIL_DISCORD_APP", "nightcap");
+  std::string application_id = environment.GetOr(
       "MOCKTAIL_DISCORD_APPLICATION_ID", MOCKTAIL_DISCORD_APPLICATION_ID);
+  if (app == "roblox" && (application_id.empty() ||
+                          application_id == MOCKTAIL_DISCORD_APPLICATION_ID)) {
+    application_id = kRobloxDiscordApplicationId;
+  }
+  config.discord_rpc_.application_id = std::move(application_id);
   config.discord_rpc_.text.browsing = environment.GetOr(
       "MOCKTAIL_DISCORD_RPC_TEXT_BROWSING",
       config.discord_rpc_.text.browsing);
@@ -555,6 +580,7 @@ RuntimeConfig RuntimeConfig::FromEnvironment(const Environment& environment) {
   }
   config.discord_rpc_valid_ =
       discord_booleans_valid && discord_presence_valid &&
+      (app == "nightcap" || app == "mapleblox" || app == "roblox") &&
       IsDiscordApplicationId(config.discord_rpc_.application_id) &&
       IsDiscordText(config.discord_rpc_.join_button_label, 32) &&
       IsDiscordText(config.discord_rpc_.text.browsing, 128) &&

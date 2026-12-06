@@ -56,9 +56,13 @@
 #include "compat/host_abi_profile.h"
 #include "compat/host_allocator_bridge.h"
 #include "jnivm/jnivm.h"
+#include "legacy/jni_onload_watchdog.h"
 #include "legacy/legacy_runtime.h"
 #include "libc_shim/libc_shim.h"
 #include "linker/linker.h"
+#include "mocktail/audio/roblox_output_device_bridge.h"
+#include "mocktail/audio/sdl_audio_capture.h"
+#include "mocktail/audio/sdl_audio_sink.h"
 #include "mocktail/graphics/bionic_egl_bridge.h"
 #include "mocktail/graphics/chrome_trace_writer.h"
 #include "runtime/engine_pump_rest.h"
@@ -66,6 +70,8 @@
 #include "runtime/display_size.h"
 #include "runtime/environment.h"
 #include "runtime/discord_rpc.h"
+#include "plugins/nightcap/nightcap_plugins.h"
+#include "runtime/failure_dialog.h"
 #include "runtime/server_info_overlay.h"
 #include "runtime/luau_codegen_switch.h"
 #include "runtime/jnivm_platform_web_callbacks.h"
@@ -76,12 +82,14 @@
 #include "runtime/roblox_cookie_store.h"
 #include "runtime/roblox_cursor_hook.h"
 #include "runtime/roblox_sky_hook.h"
+#include "runtime/roblox_http_failure_body_hook.h"
 #include "runtime/roblox_app_lifecycle.h"
 #include "runtime/roblox_capability_resolver.h"
 #include "runtime/roblox_platform_web_symbols.h"
 #include "runtime/roblox_store_purchase.h"
 #include "runtime/roblox_experience_composition.h"
 #include "runtime/roblox_game_session_native_adapter.h"
+#include "runtime/roblox_lua_app_restart.h"
 #include "runtime/roblox_mouse_behavior_query.h"
 #include "runtime/roblox_window_input_runtime.h"
 #include "runtime/roblox_text_input_jni_bridge.h"
@@ -91,6 +99,7 @@
 #include "services/client_settings_service.h"
 #include "services/cursor_picture_source.h"
 #include "services/http_client.h"
+#include "window/guest_lua_app_surface_recovery.h"
 #include "window/window.h"
 #include "window/window_game_surface_bridge.h"
 
@@ -132,11 +141,7 @@ void RestoreGameSessionJniEnvironment(void* context) {
 
 volatile uintptr_t g_libroblox_base = 0;
 extern "C" void* mocktail_gameactivity_on_trim_memory_native;
-volatile sig_atomic_t g_jni_onload_in_progress = 0;
-volatile sig_atomic_t g_jni_onload_timings_printed = 0;
 volatile sig_atomic_t g_jni_onload_soft_timeout = 0;
-volatile sig_atomic_t g_jni_onload_jmp_armed = 0;
-thread_local sigjmp_buf g_jni_onload_jmp_buf;
 thread_local sigjmp_buf g_init_with_params_jmp_buf;
 thread_local volatile sig_atomic_t g_init_with_params_recovery_in_progress = 0;
 thread_local sigjmp_buf g_start_app_with_params_jmp_buf;
@@ -1445,76 +1450,6 @@ void PrintStage(int stage, const char* description) {
 }
 
 
-bool IsUnsafeSoftTimeoutModule(void* rip) {
-  Dl_info dlinfo;
-  if (rip == nullptr || dladdr(rip, &dlinfo) == 0 || dlinfo.dli_fname == nullptr) {
-    return true;
-  }
-  const char* module = dlinfo.dli_fname;
-  return std::strstr(module, "libc.so") != nullptr ||
-         std::strstr(module, "libpthread.so") != nullptr ||
-         std::strstr(module, "ld-linux") != nullptr ||
-         std::strstr(module, "libstdc++") != nullptr ||
-         std::strstr(module, "libgcc_s") != nullptr;
-}
-
-void JniOnLoadTimeoutAlarm(int, siginfo_t* info, void* context) {
-  static_cast<void>(info);
-  auto* uc = static_cast<ucontext_t*>(context);
-#if defined(__x86_64__)
-  auto rip = uc ? static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]) : 0;
-  auto rsp = uc ? static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RSP]) : 0;
-  auto rbp = uc ? static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RBP]) : 0;
-  auto rax = uc ? static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RAX]) : 0;
-  const char* regs_format =
-      "  [timeout] RIP=0x%016llx RSP=0x%016llx RBP=0x%016llx "
-      "RAX=0x%016llx\n";
-#elif defined(__aarch64__)
-  auto rip = uc ? static_cast<uintptr_t>(uc->uc_mcontext.pc) : 0;
-  auto rsp = uc ? static_cast<uintptr_t>(uc->uc_mcontext.sp) : 0;
-  auto rbp = uc ? static_cast<uintptr_t>(uc->uc_mcontext.regs[29]) : 0;
-  auto rax = uc ? static_cast<uintptr_t>(uc->uc_mcontext.regs[0]) : 0;
-  const char* regs_format =
-      "  [timeout] PC=0x%016llx SP=0x%016llx FP=0x%016llx "
-      "X0=0x%016llx\n";
-#else
-  static_cast<void>(uc);
-  uintptr_t rip = 0, rsp = 0, rbp = 0, rax = 0;
-  const char* regs_format =
-      "  [timeout] PC=0x%016llx SP=0x%016llx FP=0x%016llx "
-      "X0=0x%016llx\n";
-#endif
-  char regs_msg[192];
-  int len = std::snprintf(
-      regs_msg, sizeof(regs_msg), regs_format,
-      static_cast<unsigned long long>(rip), static_cast<unsigned long long>(rsp),
-      static_cast<unsigned long long>(rbp), static_cast<unsigned long long>(rax));
-  write(2, regs_msg, static_cast<size_t>(len));
-
-  if (g_jni_onload_in_progress == 0 || g_jni_onload_timings_printed != 0) {
-    return;
-  }
-  g_jni_onload_timings_printed = 1;
-
-  const char prefix[] =
-      "  [timeout] JNI_OnLoad still in progress\n";
-  write(2, prefix, sizeof(prefix) - 1);
-  if (g_jni_onload_soft_timeout != 0 && g_jni_onload_jmp_armed != 0 &&
-      !IsUnsafeSoftTimeoutModule(reinterpret_cast<void*>(rip))) {
-    g_jni_onload_jmp_armed = 0;
-    g_jni_onload_in_progress = 0;
-    siglongjmp(g_jni_onload_jmp_buf, 1);
-    return;
-  }
-  if (g_jni_onload_soft_timeout != 0 && g_jni_onload_jmp_armed != 0) {
-    const char skip_msg[] =
-        "  [timeout] soft timeout skipped for unsafe module; waiting\n";
-    write(2, skip_msg, sizeof(skip_msg) - 1);
-    return;
-  }
-  _exit(124);
-}
-
 
 void PublishCurrentJniEnv(JNIEnv* env) {
   using SetCurrentJniEnvFn = void (*)(void*);
@@ -2075,6 +2010,82 @@ std::string FetchCursorPicture(void* context, const std::string& content) {
       content);
 }
 
+// An input of "disabled" is the microphone switch, which waits for a restart.
+void ApplyLiveAudioDevice(const std::string& name, bool input) {
+  using namespace mocktail::audio;
+  std::uint32_t id = 0;
+  std::string resolved;
+  mocktail::Status status;
+  if (input) {
+    std::vector<SdlRecordingDevice> devices;
+    status = ListSdlRecordingDevices(&devices);
+    if (status.ok()) {
+      status = ResolveSdlRecordingDevice(name, devices, &id, &resolved);
+    }
+    if (status.ok()) status = SwitchSdlRecordingDevice(id, &resolved);
+  } else {
+    std::vector<SdlPlaybackDevice> devices;
+    status = ListSdlPlaybackDevices(&devices);
+    if (status.ok()) {
+      status = ResolveSdlPlaybackDevice(name, devices, &id, &resolved);
+    }
+    if (status.ok()) status = SwitchSdlPlaybackDevice(id, &resolved);
+  }
+  const char* side = input ? "input" : "output";
+  if (!status.ok()) {
+    std::fprintf(stderr, "  [live] cannot switch audio %s: %s\n", side,
+                 status.message().c_str());
+    return;
+  }
+  RobloxOutputDeviceBridge::NoteHostDevice(id, input);
+  std::fprintf(stderr, "  [live] audio %s=%s\n", side, resolved.c_str());
+}
+
+void ApplyLiveConfig(
+    const mocktail::runtime::LiveConfigChange& change,
+    mocktail::runtime::RobloxWindowInputRuntime* input,
+    mocktail::runtime::DiscordRpcSession* discord,
+    mocktail::runtime::MemoryLimitWatchdog* watchdog) {
+  const auto& before = change.before;
+  const auto& after = change.after;
+  const auto& capabilities = after.input_capabilities();
+  if (input != nullptr) {
+    input->SetRawMouseEnabled(capabilities.raw_mouse);
+    input->SetGamepadStickDeadzone(
+        static_cast<float>(capabilities.controller_deadzone) / 100.0F);
+    std::fprintf(stderr, "  [live] raw_mouse=%d stick_deadzone=%d%%\n",
+                 capabilities.raw_mouse ? 1 : 0,
+                 capabilities.controller_deadzone);
+  }
+  if (after.window().title != before.window().title) {
+    mocktail::window::SetTitle(after.window().title.c_str());
+  }
+  if (watchdog != nullptr && after.performance().memory_limit_mb !=
+                                 before.performance().memory_limit_mb) {
+    watchdog->Stop();
+    std::string error;
+    if (after.performance().memory_limit_enabled() &&
+        !watchdog->Start(after.performance().memory_limit_bytes(), &error)) {
+      std::fprintf(stderr, "  [live] memory limit: %s\n", error.c_str());
+    } else {
+      std::fprintf(stderr, "  [live] memory limit=%llu MiB\n",
+                   static_cast<unsigned long long>(
+                       after.performance().memory_limit_mb));
+    }
+  }
+  if (!mocktail::runtime::SameDiscordDisplay(before.discord_rpc(),
+                                             after.discord_rpc())) {
+    discord->Reconfigure(after.discord_rpc());
+  }
+  if (after.audio_output_device() != before.audio_output_device()) {
+    ApplyLiveAudioDevice(after.audio_output_device(), false);
+  }
+  if (after.audio_input_device() != before.audio_input_device() &&
+      before.microphone_enabled() && after.microphone_enabled()) {
+    ApplyLiveAudioDevice(after.audio_input_device(), true);
+  }
+}
+
 // Must run before any libroblox code does: it patches the cursor draw.
 void InstallCursorHooks(uintptr_t base) {
   mocktail::runtime::RobloxCursorOptions options;
@@ -2148,6 +2159,16 @@ void InstallSkyHook(uintptr_t base) {
   }
 }
 
+void InstallHttpFailureBodyHook(uintptr_t base) {
+  std::string error;
+  if (!mocktail::runtime::InstallRobloxHttpFailureBodyHook(base, &error)) {
+    std::cerr << "  [http] failed-response bodies not logged for this Roblox "
+                 "version: "
+              << error << '\n'
+              << std::flush;
+  }
+}
+
 extern "C" void mocktail_before_soinfo_constructors(const char* realpath,
                                                     uintptr_t base) {
   if (realpath == nullptr || std::strstr(realpath, "libroblox.so") == nullptr ||
@@ -2158,6 +2179,7 @@ extern "C" void mocktail_before_soinfo_constructors(const char* realpath,
   g_libroblox_base = base;
   InstallCursorHooks(base);
   InstallSkyHook(base);
+  InstallHttpFailureBodyHook(base);
   DisableOverlaidAssetMappings(base);
   g_mocktail_abort_libroblox_base = base;
   g_libroblox_base_static = base;
@@ -2927,11 +2949,11 @@ jobject BuildPlatformParams(JNIEnv* env, jobject surface, bool is_headless) {
   SetIntField(env, params, "screenHeight", platform_display.height);
   SetIntField(env, params, "densityDpi", 160);
   SetIntField(env, params, "viewportWidthMm",
-              mocktail::runtime::PixelsToMillimetersAt160Dpi(
-                  platform_window.width));
+              mocktail::runtime::PixelsToMillimetersAtDesktopDpi(
+                  platform_display.width));
   SetIntField(env, params, "viewportHeightMm",
-              mocktail::runtime::PixelsToMillimetersAt160Dpi(
-                  platform_window.height));
+              mocktail::runtime::PixelsToMillimetersAtDesktopDpi(
+                  platform_display.height));
   const mocktail::window::WindowViewportSnapshot viewport =
       mocktail::window::GetWindowViewportSnapshot();
   SetFloatField(env, params, "dpiScale", viewport.dpi_scale);
@@ -3642,6 +3664,148 @@ static std::string RuntimeBionicAdapterPath(const char* name) {
   return directory + "/" + name;
 }
 
+
+// What the guest LuaApp needs to restart onto a recreated surface. Set once
+// after the real StartAppWithParams and used only from the main loop.
+struct GuestLuaAppRestartState {
+  std::atomic<bool> ready{false};
+  jclass native_gl_class = nullptr;
+  jstring app_params = nullptr;
+  jobject surface = nullptr;
+  bool is_headless = false;
+  std::string launch_mode;
+  jnivm::RobloxAuthIdentity account_identity;
+  mocktail::runtime::GameSurface engine_surface;
+  std::chrono::steady_clock::time_point engine_surface_time;
+  mocktail::runtime::LuaAppRestartSymbols symbols;
+};
+
+GuestLuaAppRestartState g_guest_lua_app_restart;
+
+void RetainGuestLuaAppRestartInputs(
+    JNIEnv* env, jclass native_gl_class, jstring app_params, jobject surface,
+    bool is_headless, const char* launch_mode,
+    const jnivm::RobloxAuthIdentity& account_identity,
+    NativeAppBridgeObjectParamsFn start_app_with_params,
+    NativeSetTaskSchedulerBackgroundModeFn set_task_scheduler_background_mode) {
+  GuestLuaAppRestartState& state = g_guest_lua_app_restart;
+  if (env == nullptr || native_gl_class == nullptr || app_params == nullptr ||
+      surface == nullptr || start_app_with_params == nullptr ||
+      set_task_scheduler_background_mode == nullptr ||
+      state.symbols.pause_app == nullptr) {
+    std::cerr << "  [surface] guest LuaApp restart unavailable: startup "
+                 "inputs or engine symbols are missing\n"
+              << std::flush;
+    return;
+  }
+  jclass retained_class =
+      static_cast<jclass>(env->NewGlobalRef(native_gl_class));
+  jstring retained_app_params =
+      static_cast<jstring>(env->NewGlobalRef(app_params));
+  jobject retained_surface = env->NewGlobalRef(surface);
+  if (retained_class == nullptr || retained_app_params == nullptr ||
+      retained_surface == nullptr) {
+    if (retained_class != nullptr) env->DeleteGlobalRef(retained_class);
+    if (retained_app_params != nullptr) {
+      env->DeleteGlobalRef(retained_app_params);
+    }
+    if (retained_surface != nullptr) env->DeleteGlobalRef(retained_surface);
+    std::cerr << "  [surface] guest LuaApp restart unavailable: could not "
+                 "retain JNI references\n"
+              << std::flush;
+    return;
+  }
+  state.native_gl_class = retained_class;
+  state.app_params = retained_app_params;
+  state.surface = retained_surface;
+  state.is_headless = is_headless;
+  state.launch_mode = launch_mode != nullptr ? launch_mode : "";
+  state.account_identity = account_identity;
+  const mocktail::window::WindowSurfaceSnapshot snapshot =
+      mocktail::window::GetWindowSurfaceSnapshot();
+  state.engine_surface = {snapshot.generation, snapshot.native_window,
+                          snapshot.width, snapshot.height, snapshot.dpi_scale};
+  state.engine_surface_time = std::chrono::steady_clock::now();
+  state.symbols.start_app = start_app_with_params;
+  state.symbols.set_task_scheduler_background_mode =
+      set_task_scheduler_background_mode;
+  state.ready.store(true, std::memory_order_release);
+}
+
+// Guest-session counterpart of
+// RobloxExperienceComposition::RestartLuaAppSurface. The new Surface is created
+// before the old one is released so the engine never sees a reused identity.
+mocktail::Status RestartGuestLuaAppSurface(
+    void*, const mocktail::runtime::GameSurface& host_surface) {
+  GuestLuaAppRestartState& state = g_guest_lua_app_restart;
+  if (!state.ready.load(std::memory_order_acquire)) {
+    return mocktail::Status::Error(
+        mocktail::StatusCode::kFailedPrecondition,
+        "guest LuaApp restart inputs were not retained");
+  }
+  const auto restart_started = std::chrono::steady_clock::now();
+  JNIEnv* env = AttachMainThreadJniEnv();
+  if (env == nullptr) {
+    return mocktail::Status::Error(mocktail::StatusCode::kUnavailable,
+                                   "main-thread JNIEnv is unavailable");
+  }
+
+  jobject surface_local = BuildMockSurface(env);
+  jobject new_surface =
+      surface_local != nullptr ? env->NewGlobalRef(surface_local) : nullptr;
+  if (surface_local != nullptr) {
+    env->DeleteLocalRef(surface_local);
+  }
+  if (new_surface == nullptr) {
+    return mocktail::Status::Error(mocktail::StatusCode::kUnavailable,
+                                   "could not create a recreated Surface");
+  }
+  jobject platform_params =
+      BuildPlatformParams(env, new_surface, state.is_headless);
+  jobject start_app_params =
+      platform_params != nullptr
+          ? BuildStartAppParams(env, state.app_params, platform_params,
+                                new_surface, state.is_headless,
+                                state.launch_mode.c_str(),
+                                state.account_identity)
+          : nullptr;
+
+  const bool exception_pending = env->ExceptionCheck() != JNI_FALSE;
+  if (exception_pending) {
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+  }
+  const mocktail::Status status =
+      exception_pending || start_app_params == nullptr
+          ? mocktail::Status::Error(mocktail::StatusCode::kUnavailable,
+                                    "could not build guest LuaApp start params")
+          : mocktail::runtime::RestartLuaApp(env, state.native_gl_class,
+                                             state.symbols, start_app_params);
+
+  if (start_app_params != nullptr) env->DeleteLocalRef(start_app_params);
+  if (platform_params != nullptr) env->DeleteLocalRef(platform_params);
+  if (!status.ok()) {
+    env->DeleteGlobalRef(new_surface);
+    std::cerr << "  [surface] guest LuaApp restart failed: " << status.message()
+              << '\n'
+              << std::flush;
+    return status;
+  }
+  env->DeleteGlobalRef(state.surface);
+  state.surface = new_surface;
+  state.engine_surface = host_surface;
+  state.engine_surface_time = std::chrono::steady_clock::now();
+  std::fprintf(stderr,
+               "  [surface] guest LuaApp restarted generation=%llu "
+               "pixels=%ux%u ms=%lld\n",
+               static_cast<unsigned long long>(host_surface.generation),
+               host_surface.width, host_surface.height,
+               static_cast<long long>(
+                   std::chrono::duration_cast<std::chrono::milliseconds>(
+                       state.engine_surface_time - restart_started)
+                       .count()));
+  return mocktail::Status::Ok();
+}
 
 void* EngineStartupThread(void* arg) {
   auto* context = static_cast<EngineStartupContext*>(arg);
@@ -4491,6 +4655,13 @@ std::cerr << "  [engine] nativeAppBridgeV2InitWithParams recovered\n"
 	          << std::flush;
 	      pthread_exit(nullptr);
 	    }
+	    if (effective_call_real_start_app_with_params &&
+	        context->game_session_runtime == nullptr) {
+	      RetainGuestLuaAppRestartInputs(
+	          env, native_gl_class, app_params, surface, is_headless,
+	          launch_mode, account_identity, context->native_start_app_with_params,
+	          context->native_set_task_scheduler_background_mode);
+	    }
 	  }
 
 
@@ -4671,11 +4842,18 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
                 << "; continuing without Rich Presence\n";
     }
   }
+  mocktail::runtime::ServerMonitor server_monitor;
+  server_monitor.Start();
   mocktail::runtime::ServerInfoOverlay server_info(
-      runtime_config.overlay(), CurrentRuntimePaths().config_file());
+      server_monitor, runtime_config.overlay(),
+      CurrentRuntimePaths().config_file(), dependencies.overlay_baseline());
   if (!runtime_config.headless()) {
     server_info.Start();
   }
+  nightcap::plugins::NightcapPlugins plugins(
+      process_environment, CurrentRuntimePaths().config_root(),
+      CurrentRuntimePaths().config_file(), CurrentRuntimePaths().data_root(),
+      dependencies.account_identity().user_id, discord_rpc, server_monitor);
   mocktail::runtime::LuauCodegenMenuSwitch luau_codegen_switch(
       [&process_environment]() -> std::uint8_t* {
         if (process_environment.GetOr("MOCKTAIL_LUAU_CODEGEN_MENU_SWITCH",
@@ -4696,7 +4874,7 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
         }
         return flag;
       },
-      discord_rpc.observer());
+      plugins.observer(discord_rpc.observer()));
   const mocktail::runtime::InputCapabilityConfig& input_capabilities =
       runtime_config.input_capabilities();
   if (!runtime_config.frame_rate().valid()) {
@@ -4799,6 +4977,9 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
       std::to_string(build_profile.version_code);
   SetEnvDefault("MOCKTAIL_ROBLOX_VERSION_CODE",
                 roblox_version_code.c_str());
+  plugins.Publish("session.roblox",
+                  {{"version", GetEnvString("MOCKTAIL_ROBLOX_VERSION", "")},
+                   {"versionCode", build_profile.version_code}});
   const std::string default_user_agent =
       "Roblox/" + build_profile.version_name +
       " (Linux; Android 33; Mapleblox)";
@@ -4978,16 +5159,11 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
               << std::flush;
     window_initialised = mocktail::window::Init(win_w, win_h, win_title);
     if (!window_initialised) {
-      if (IsEnabled("MOCKTAIL_SOBER_MODE")) {
-        std::cerr << "  [window] FATAL: Sober-style startup requires a "
-                  << "working SDL video device. Check DISPLAY/WAYLAND_DISPLAY "
-                  << "and SDL3.\n"
-                  << std::flush;
-        return EXIT_FAILURE;
-      }
-      std::cerr
-          << "  [window] WARNING: window init failed, continuing headless\n"
-          << std::flush;
+      std::cerr << "[FATAL] The game window could not be opened. Check that "
+                   "DISPLAY or WAYLAND_DISPLAY is set and the graphics driver "
+                   "works; the [window] lines above have SDL's error.\n"
+                << std::flush;
+      return EXIT_FAILURE;
     } else {
       std::cout << "  [window] Window ready; waiting for Roblox frames\n"
                 << std::flush;
@@ -5178,6 +5354,13 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
       if (std::strcmp(name, "libvulkan.so") == 0) {
         bionic_vulkan_adapter_handle = h;
       }
+    } else if (std::strcmp(name, "libvulkan.so") == 0) {
+      std::cerr << "[FATAL] Mapleblox's Vulkan adapter could not load: "
+                << ::dlerror()
+                << ". A system library it needs is missing or newer than "
+                   "the one Mapleblox was built against; update or rebuild "
+                   "Mapleblox, or switch the renderer to OpenGL.\n";
+      return EXIT_FAILURE;
     } else {
       std::cerr << "  [warn]  Could not preload " << name
                 << ": " << ::dlerror() << '\n';
@@ -5232,6 +5415,7 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
       "ALooper_release",
       "ALooper_removeFd",
       "AMediaCodec_configure",
+      "AMediaCodec_createCodecByName",
       "AMediaCodec_createDecoderByType",
       "AMediaCodec_createEncoderByType",
       "AMediaCodec_delete",
@@ -5845,54 +6029,31 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
     }
   }
 
-  // Register imports before loading synthetic SONAMEs.
-  {
-    int fd = ::open(library_path.c_str(), O_RDONLY);
-    if (fd >= 0) {
-      struct stat st;
-      if (::fstat(fd, &st) == 0) {
-        void* map = ::mmap(nullptr, static_cast<size_t>(st.st_size),
-                           PROT_READ, MAP_PRIVATE, fd, 0);
-        if (map != MAP_FAILED) {
-          auto* ehdr = reinterpret_cast<Elf64_Ehdr*>(map);
-          auto* shdr = reinterpret_cast<Elf64_Shdr*>(
-              reinterpret_cast<char*>(map) + ehdr->e_shoff);
-          Elf64_Shdr* dynsym_hdr = nullptr;
-          Elf64_Shdr* dynstr_hdr = nullptr;
-          for (int si = 0; si < ehdr->e_shnum; ++si) {
-            if (shdr[si].sh_type == SHT_DYNSYM) dynsym_hdr = &shdr[si];
-            else if (shdr[si].sh_type == SHT_STRTAB && si != ehdr->e_shstrndx)
-              dynstr_hdr = &shdr[si];
-          }
-          if (dynsym_hdr && dynstr_hdr) {
-            auto* syms = reinterpret_cast<Elf64_Sym*>(
-                reinterpret_cast<char*>(map) + dynsym_hdr->sh_offset);
-            const char* strtab = reinterpret_cast<const char*>(map)
-                                 + dynstr_hdr->sh_offset;
-            size_t num_syms = dynsym_hdr->sh_size / sizeof(Elf64_Sym);
-            int auto_registered = 0;
-            for (size_t si = 0; si < num_syms; ++si) {
-              if (syms[si].st_shndx != SHN_UNDEF) continue;
-              const char* name = strtab + syms[si].st_name;
-              if (!name || name[0] == '\0') continue;
-              if (linker::GetBionicSymbols().count(name)) continue;
-              auto result = ResolveSymbolForBionic(name, has_window,
-                                                  real_gles_handle,
-                                                  stub_handles);
-              if (result.address != nullptr) {
-                linker::RegisterSymbol(name, result.address);
-                ++auto_registered;
-              }
-            }
-            std::cout << "  [linker] Auto-registered " << auto_registered
-                      << " additional ELF symbols from " << library_path
-                      << '\n';
-          }
-          ::munmap(map, static_cast<size_t>(st.st_size));
-        }
+  // Register imports before loading synthetic SONAMEs. Roblox dlopens its
+  // voice chat library itself, and the guest linker fails it on any import
+  // libroblox.so does not share.
+  const std::size_t library_slash = library_path.rfind('/');
+  const std::string webrtc_path =
+      library_slash == std::string::npos
+          ? std::string()
+          : library_path.substr(0, library_slash + 1) + "librobloxwebrtc.so";
+  for (const std::string& import_path : {library_path, webrtc_path}) {
+    if (import_path.empty()) continue;
+    const std::vector<std::string> imports =
+        compat::ReadElfUndefinedImports(import_path);
+    if (imports.empty()) continue;
+    int auto_registered = 0;
+    for (const std::string& name : imports) {
+      if (linker::GetBionicSymbols().count(name)) continue;
+      auto result = ResolveSymbolForBionic(name.c_str(), has_window,
+                                           real_gles_handle, stub_handles);
+      if (result.address != nullptr) {
+        linker::RegisterSymbol(name, result.address);
+        ++auto_registered;
       }
-      ::close(fd);
     }
+    std::cout << "  [linker] Auto-registered " << auto_registered
+              << " additional ELF symbols from " << import_path << '\n';
   }
 
   // Load synthetic libraries only after the import map is complete.
@@ -5982,7 +6143,7 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
   JavaVM* raw_vm = jni_vm->GetJavaVM();
   PublishCurrentJniEnv(jni_vm->GetJNIEnv());
   int jni_timeout_ms =
-      GetEnvInt("MOCKTAIL_JNI_ONLOAD_TIMEOUT_MS", 3000);
+      GetEnvInt("MOCKTAIL_JNI_ONLOAD_TIMEOUT_MS", 30000);
   bool soft_timeout_enabled = IsEnabled("MOCKTAIL_JNI_ONLOAD_SOFT_TIMEOUT");
   bool soft_timeout_forced =
       IsEnabled("MOCKTAIL_JNI_ONLOAD_SOFT_TIMEOUT_FORCE");
@@ -5996,6 +6157,7 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
   g_jni_onload_soft_timeout = soft_timeout_enabled && soft_timeout_forced;
 
   jint jni_version = JNI_ERR;
+  const auto jni_onload_started = std::chrono::steady_clock::now();
   if (jni_timeout_ms > 0 && g_jni_onload_soft_timeout != 0) {
     std::cout << "  [jvm] JNI_OnLoad soft timeout watcher armed: "
               << jni_timeout_ms << "ms\n"
@@ -6008,10 +6170,20 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
       std::cout << "  [jvm] JNI_OnLoad worker thread creation failed: "
                 << create_result << "\n"
                 << std::flush;
+      const mocktail::legacy::JniOnLoadWatchdog watchdog(
+          jni_timeout_ms, mocktail::legacy::kJniOnLoadSlowWarningMs);
       jni_version = jni_onload(raw_vm, nullptr);
     } else {
-      const mocktail::runtime::OwnedPthreadWaitResult wait_result =
-          onload_thread.WaitFor(jni_timeout_ms, 10);
+      const int warn_ms =
+          std::min(mocktail::legacy::kJniOnLoadSlowWarningMs, jni_timeout_ms);
+      mocktail::runtime::OwnedPthreadWaitResult wait_result =
+          onload_thread.WaitFor(warn_ms, 10);
+      if (!wait_result.joined() && warn_ms < jni_timeout_ms) {
+        std::cerr << mocktail::legacy::JniOnLoadSlowWarning(warn_ms,
+                                                            jni_timeout_ms)
+                  << std::flush;
+        wait_result = onload_thread.WaitFor(jni_timeout_ms - warn_ms, 10);
+      }
       if (wait_result.joined()) {
         jni_version = async_context.result;
       } else {
@@ -6030,34 +6202,29 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
                   << " error=" << cancel_result.wait.platform_error
                   << "; terminating without RAII unwind\n"
                   << std::flush;
+        mocktail::runtime::PrepareSignalSafeFailureMessage(
+            mocktail::legacy::JniOnLoadTimeoutDialogMessage(jni_timeout_ms));
+        mocktail::runtime::SendPreparedFailureMessage();
         std::_Exit(EXIT_FAILURE);
       }
     }
   } else {
     if (jni_timeout_ms > 0) {
-      g_jni_onload_in_progress = 1;
-      g_jni_onload_timings_printed = 0;
-      std::cout << "  [jvm] JNI_OnLoad timeout watchdog armed: "
-                << jni_timeout_ms << "ms\n"
+      std::cout << "  [jvm] JNI_OnLoad watchdog armed: " << jni_timeout_ms
+                << "ms\n"
                 << std::flush;
-      struct sigaction action;
-      action.sa_sigaction = JniOnLoadTimeoutAlarm;
-      action.sa_flags = SA_SIGINFO | SA_RESETHAND;
-      sigemptyset(&action.sa_mask);
-      sigaction(SIGALRM, &action, nullptr);
-      alarm((jni_timeout_ms + 999) / 1000);
     }
-
+    const mocktail::legacy::JniOnLoadWatchdog watchdog(
+        jni_timeout_ms, mocktail::legacy::kJniOnLoadSlowWarningMs);
     jni_version = jni_onload(raw_vm, nullptr);
-
-    if (jni_timeout_ms > 0) {
-      g_jni_onload_in_progress = 0;
-      g_jni_onload_jmp_armed = 0;
-      alarm(0);
-    }
   }
+  const long long jni_onload_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - jni_onload_started)
+          .count();
 
-  std::cout << "  JNI_OnLoad returned. Requested JNI version: 0x"
+  std::cout << "  JNI_OnLoad returned after " << jni_onload_ms
+            << " ms. Requested JNI version: 0x"
             << std::hex << std::setw(8) << std::setfill('0') << jni_version
             << std::dec << '\n';
 
@@ -6397,6 +6564,12 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
                 roblox_handle,
                 "Java_com_roblox_engine_jni_NativeGLInterface_"
                 "setTaskSchedulerBackgroundMode"));
+    // Written before the engine startup thread exists, read only afterwards.
+    g_guest_lua_app_restart.symbols.pause_app =
+        reinterpret_cast<mocktail::runtime::NativeAppBridgeV2PauseAppFn>(
+        linker::ResolveSymbol(roblox_handle,
+                              "Java_com_roblox_engine_jni_NativeGLInterface_"
+                              "nativeAppBridgeV2PauseApp"));
     auto* native_send_app_ready =
         reinterpret_cast<NativeSendAppReadyFn>(linker::ResolveSymbol(
             roblox_handle,
@@ -7149,6 +7322,10 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
           std::make_shared<mocktail::runtime::RobloxWindowInputRuntime>(
               input_environment, input_symbols);
       window_input_runtime->SetRawMouseEnabled(input_capabilities.raw_mouse);
+      window_input_runtime->SetGamepadStickDeadzone(
+          static_cast<float>(input_capabilities.controller_deadzone) / 100.0F);
+      std::fprintf(stderr, "[gamepad] stick deadzone %d%%\n",
+                   input_capabilities.controller_deadzone);
       const mocktail::Status input_status = window_input_runtime->Initialize();
       if (!input_status.ok()) {
         std::cerr << "[FATAL] Typed production input did not initialize: "
@@ -7177,6 +7354,7 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
   bool game_surface_events_completed = true;
   bool input_shutdown_completed = window_input_runtime == nullptr;
   bool resize_readiness_completed = true;
+  bool window_quit_failed = false;
   if (mocktail::window::IsInitialised()) {
     std::cout << "  [main] engine pump rest: "
               << mocktail::runtime::EnginePumpRestModeName(
@@ -7203,7 +7381,45 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
               experience_consumer,
               mocktail::window::MakeWindowResizeReadinessCommitObserver());
     }
+    // The login screen has no game session or subscribed composition, so
+    // nothing else consumes surface events there.
+    std::unique_ptr<mocktail::window::GuestLuaAppSurfaceRecovery>
+        guest_surface_recovery;
+    std::unique_ptr<mocktail::window::WindowGameSurfaceBridge>
+        guest_surface_bridge;
+    if (surface_bridge == nullptr &&
+        g_guest_lua_app_restart.ready.load(std::memory_order_acquire)) {
+      guest_surface_recovery =
+          std::make_unique<mocktail::window::GuestLuaAppSurfaceRecovery>(
+              nullptr, &RestartGuestLuaAppSurface,
+              g_guest_lua_app_restart.engine_surface,
+              g_guest_lua_app_restart.engine_surface_time);
+      guest_surface_bridge =
+          std::make_unique<mocktail::window::WindowGameSurfaceBridge>(
+              mocktail::window::MakeWindowGameSurfaceEventSource(),
+              guest_surface_recovery->Consumer());
+    }
     const auto drain_game_surface_events = [&]() {
+      if (surface_bridge == nullptr && guest_surface_bridge != nullptr) {
+        // After authentication the composition is the only event consumer.
+        if (experience_composition != nullptr &&
+            experience_composition->subscribed()) {
+          guest_surface_bridge.reset();
+          guest_surface_recovery.reset();
+          return true;
+        }
+        const mocktail::window::WindowGameSurfaceDrainResult guest_result =
+            guest_surface_bridge->Drain();
+        if (!guest_result.ok()) {
+          // Best effort: never end the session over a failed recovery.
+          std::cerr << "  [surface] guest LuaApp surface recovery disabled: "
+                    << guest_result.status.message() << '\n'
+                    << std::flush;
+          guest_surface_bridge.reset();
+          guest_surface_recovery.reset();
+        }
+        return true;
+      }
       if (surface_bridge == nullptr) {
         return true;
       }
@@ -7235,8 +7451,17 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
     uint64_t fps_engine_ns = 0;
     uint64_t fps_launch_ns = 0;
     uint64_t fps_pace_sleep_ns = 0;
+    uint64_t live_config_due_ms = 0;
     while (true) {
       const uint64_t fps_tick_start_ns = fps_trace ? MonotonicNanos() : 0;
+      if (dependencies.live_config() != nullptr &&
+          MonotonicMillis() >= live_config_due_ms) {
+        live_config_due_ms = MonotonicMillis() + 500;
+        if (const auto change = dependencies.live_config()->Poll()) {
+          ApplyLiveConfig(*change, window_input_runtime.get(), &discord_rpc,
+                          dependencies.memory_watchdog());
+        }
+      }
       const bool keep_window_open = mocktail::window::PumpEvents();
       game_surface_events_completed = drain_game_surface_events();
       const uint64_t fps_after_sdl_ns = fps_trace ? MonotonicNanos() : 0;
@@ -7345,6 +7570,11 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
       }
     }
     std::cout << "  [main] window closed, shutting down\n" << std::flush;
+    if (const mocktail::Status mute_status = mocktail::audio::MuteSdlPlayback();
+        !mute_status.ok()) {
+      std::cerr << "  [main] muting audio for shutdown failed: "
+                << mute_status.message() << '\n';
+    }
     real_frame_presented = mocktail::window::HasPresentedFrame();
     if (text_input_bridge != nullptr) {
       input_shutdown_completed = text_input_bridge->Shutdown().ok();
@@ -7437,6 +7667,12 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
       std::cerr << "[FATAL] Real resize readiness failed: "
                 << failure.message() << '\n';
     }
+    const mocktail::Status window_quit_status =
+        mocktail::window::QuitFailureStatus();
+    if (!window_quit_status.ok()) {
+      window_quit_failed = true;
+      std::cerr << "[FATAL] " << window_quit_status.message() << '\n';
+    }
     const mocktail::Status audio_shutdown_status =
         dependencies.ShutdownBeforePlatform();
     if (!audio_shutdown_status.ok()) {
@@ -7485,6 +7721,9 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
   if (is_headless) {
     std::cerr << "[FATAL] Headless LuaApp readiness evidence is not wired into "
                  "the supported runtime yet.\n";
+    return EXIT_FAILURE;
+  }
+  if (window_quit_failed) {
     return EXIT_FAILURE;
   }
   if (!real_frame_presented) {

@@ -37,17 +37,23 @@ side by side.
 - **Mouse and keyboard.** The PC home screen and side menu, raw mouse input,
   and your own cursor theme.
 - **Performance.** Less idle CPU use and faster texture loading.
-- **Custom assets.** Cursors, fonts and skies go in
+- **Custom assets.** Cursors, fonts, sounds and skies go in
   `~/.local/share/mocktail/asset_overlay`, same layout as Sober's. Settings >
-  Appearance imports sky packs, zips included, switches between them, and
-  swaps Roblox's fonts for one of yours. Fleasion works too.
+  Appearance imports sky packs, zips included, switches between them, swaps
+  Roblox's fonts for one of yours, and sets the arrow, pointer and text
+  cursors from any PNG. Settings > Sounds swaps the death, jump and other
+  character sounds. Fleasion works too.
 - **Overlays.** FPS, ping, and the server's location when you join.
 - **Discord.** Shows the game you're playing.
+- **Plugins.** Small JavaScript add-ons, such as a Now Playing panel, each in
+  its own sandbox with only the permissions you accept at install. Settings >
+  Plugins imports a plugin folder or `.zip`, checks it first, and starts a new
+  one from a TypeScript starter.
 - **Settings window.** Every option in one place.
 
 More: [custom textures](textures/README.md) ·
-[performance](docs/PERFORMANCE.md) · [FFlags](docs/FFLAGS.md) · [FAQ](FAQ.md) ·
-[changelog](CHANGELOG.md) · [roadmap](docs/ROADMAP.md)
+[performance](docs/PERFORMANCE.md) · [FFlags](docs/FFLAGS.md) · [plugins](docs/plugins/README.md) ·
+[FAQ](FAQ.md) · [changelog](CHANGELOG.md)
 
 ## Install with AppImage
 
@@ -99,13 +105,15 @@ the app menu back at the regular build.
 
 ## Distribution packages
 
-Each release also carries a DEB, an RPM, and a pacman package, with a
-`.sha256` beside every file on the
-[releases page](https://github.com/CoderDayton/nightcap/releases/latest):
+Each release also carries a DEB, an RPM for each supported Fedora release
+(`fc44`, `fc45`), and a pacman package, with a signed `SHA256SUMS` covering
+every file, on the
+[releases page](https://github.com/CoderDayton/nightcap/releases/latest).
+Pick the RPM whose `fc` number matches your Fedora:
 
 ```bash
 sudo apt install ./nightcap_<version>_amd64.deb
-sudo dnf install ./nightcap-<version>-1.x86_64.rpm
+sudo dnf install ./nightcap-<version>-1.fc45.x86_64.rpm
 sudo pacman -U nightcap-<version>-1-x86_64.pkg.tar.zst
 ```
 
@@ -142,6 +150,28 @@ removing the marker.
 
 </details>
 
+## Plugins
+
+Plugins are small JavaScript add-ons that run beside the game, each in its
+own sandbox. They can show panels over the game, set your Discord status, or
+read Roblox's public APIs, but only what you agreed to when you installed
+them.
+
+- **Install one:** Settings > Plugins > Import a plugin, then pick its folder
+  or `.zip`.
+- **Make your own:** Settings > Plugins > New plugin. That starts one from the
+  TypeScript starter and opens its folder.
+
+Docs:
+
+- [Plugin guide](docs/plugins/README.md): installing, permissions, and
+  writing your first plugin.
+- [API reference](docs/plugins/reference.md): every call, event and
+  `plugin.json` field.
+- [HUD panels](docs/plugins/panels.md): drawing over the game.
+- [TypeScript starter](docs/plugins/examples/typescript-starter/README.md)
+  and the [Now Playing example](docs/plugins/examples/now-playing/README.md).
+
 ## FFlag overrides
 
 Put a JSON object in `$XDG_CONFIG_HOME/mocktail/fflags.json` (usually
@@ -162,6 +192,11 @@ caused by `Color3` errors in the newer SDUI page. An explicit
 PC profiles also set `FIntFlyoutTestVariantRollout12` to `2`, which shows the
 desktop side panel menu. An explicit override takes precedence.
 
+PC profiles set `FFlagDebugDisableDRS` to `true`. Roblox's dynamic resolution
+otherwise draws the 3D scene a pixel smaller than the window and stretches it,
+which blurs everything but the UI. Set it to `false` to let Roblox lower the
+resolution when the frame rate drops.
+
 PC profiles compile the app's menus to native code with
 `FFlagDebugLuauCodegenAll`, and turn it off while you are in a game. Setting
 it yourself turns the switching off and your value applies everywhere. See
@@ -173,6 +208,7 @@ it yourself turns the switching off and your value applies everywhere. See
   "DFIntExample": "120"
 }
 ```
+
 ## Settings
 
 Open the settings window from the app menu: right-click Nightcap and pick
@@ -227,6 +263,7 @@ sudo apt install build-essential cmake git ninja-build pkg-config lld \
   libutf8proc-dev libfontconfig1-dev libegl-dev libvulkan-dev \
   libplacebo-dev libavcodec-dev zlib1g-dev
 ```
+
 </details>
 
 <details>
@@ -238,6 +275,7 @@ sudo pacman -S --needed base-devel cmake git ninja pkgconf lld sdl3 sdl3_ttf \
   libadwaita libsecret webkitgtk-6.0 libutf8proc fontconfig libglvnd \
   libplacebo ffmpeg vulkan-headers vulkan-icd-loader zlib
 ```
+
 </details>
 
 <details>
@@ -252,6 +290,7 @@ sudo dnf install gcc-c++ cmake git ninja-build pkgconf-pkg-config lld \
   utf8proc-devel fontconfig-devel libglvnd-devel vulkan-headers \
   vulkan-loader-devel libplacebo-devel ffmpeg-free-devel zlib-ng-compat-devel
 ```
+
 </details>
 
 ```bash
@@ -283,12 +322,6 @@ To run the same checks as CI before each commit and push, install
 ```bash
 lefthook install
 ```
-
-## Known limitations
-
-Nightcap does not currently work with `hardened_malloc`. Using
-`hardened_malloc` may cause Nightcap to fail to start or crash during runtime.
-Run Nightcap without `hardened_malloc` enabled.
 
 ## License
 

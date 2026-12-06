@@ -321,6 +321,12 @@ bool MergeDesktopAppPolicyClientSettingsOverride(std::string_view policy_json,
   // server-side experiment that does not reach this client. Variant 2 is the
   // desktop side panel; an explicit user override is preserved.
   overrides.emplace("FIntFlyoutTestVariantRollout12", "2");
+  overrides.emplace("FFlagDebugDisableDRS", "True");
+  // thumbnails.roblox.com/v1/batch allows 5 requests a second per address. A
+  // 429 fails every queued thumbnail and none are retried, leaving icons blank
+  // after fast navigation. One batch at a time, 4 a second, stays under it.
+  overrides.emplace("DFIntBatchThumbnailMaxReqests", "1");
+  overrides.emplace("DFIntBatchThumbnailJobRunsPerSecond", "4");
   *merged_json = overrides.dump();
   return true;
 }

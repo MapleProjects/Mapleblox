@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "mocktail/platform/application_id.h"
+#include "runtime/failure_reason.h"
 
 namespace {
 
@@ -18,9 +19,9 @@ constexpr char kFailurePacket = 'F';
 constexpr char kSuccessPacket = 'S';
 constexpr char kProgressPacket = 'P';
 constexpr char kLogFolderPacket = 'L';
+constexpr char kSessionLogPacket = 'G';
 constexpr std::size_t kMaximumPacketBytes = 4096;
-constexpr std::string_view kDefaultMessage =
-    "Mapleblox closed unexpectedly because of an internal error.";
+constexpr std::string_view kDefaultMessage = "Mapleblox closed unexpectedly.";
 constexpr std::string_view kDefaultProgressMessage = "Installing Roblox...";
 // Keep AdwAlertDialog semantics while preventing host GTK themes such as
 // Breeze from replacing the compact dark crash-card appearance.
@@ -63,6 +64,14 @@ window.dialog-window.alert {
   font-size: 14px;
 }
 
+.alert .mocktail-failure-details {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.78);
+  background-color: #2b2c30;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
 .alert .response-area {
   padding: 24px;
   padding-top: 12px;
@@ -89,40 +98,10 @@ window.dialog-window.alert {
 }
 )css";
 
-constexpr char kProgressStyle[] = R"css(
-window.mocktail-update-progress {
-  background-color: #202125;
-  color: #f7f7f8;
-}
-
-window.mocktail-update-progress headerbar {
-  background: transparent;
-  border: none;
-  box-shadow: none;
-}
-
-.mocktail-update-progress-content {
-  border-spacing: 34px;
-}
-
-.mocktail-update-progress-label {
-  color: #f7f7f8;
-  font-size: 26px;
-  font-weight: 700;
-}
-
-.mocktail-update-progress-spinner {
-  min-width: 64px;
-  min-height: 64px;
-  -gtk-icon-size: 64px;
-  color: #f7f7f8;
-}
-)css";
-
 struct ProgressState {
   GMainLoop* loop = nullptr;
   GtkWindow* window = nullptr;
-  GtkLabel* label = nullptr;
+  AdwStatusPage* page = nullptr;
   guint source_id = 0;
 };
 
@@ -143,14 +122,6 @@ std::string ValidMessage(std::string_view message) {
 void InstallDialogStyle(GdkDisplay* display) {
   GtkCssProvider* provider = gtk_css_provider_new();
   gtk_css_provider_load_from_string(provider, kDialogStyle);
-  gtk_style_context_add_provider_for_display(
-      display, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_USER);
-  g_object_unref(provider);
-}
-
-void InstallProgressStyle(GdkDisplay* display) {
-  GtkCssProvider* provider = gtk_css_provider_new();
-  gtk_css_provider_load_from_string(provider, kProgressStyle);
   gtk_style_context_add_provider_for_display(
       display, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_USER);
   g_object_unref(provider);
@@ -181,11 +152,8 @@ bool InitializeUi(UiStyle style) {
                                      ADW_COLOR_SCHEME_FORCE_DARK);
   adw_style_manager_set_color_scheme(adw_style_manager_get_for_display(display),
                                      ADW_COLOR_SCHEME_FORCE_DARK);
-  if (style == UiStyle::kDialog) {
-    InstallDialogStyle(display);
-  } else {
-    InstallProgressStyle(display);
-  }
+  // The progress window keeps the stock style, as the settings window does.
+  if (style == UiStyle::kDialog) InstallDialogStyle(display);
   return true;
 }
 
@@ -229,10 +197,49 @@ void OnDialogResponse(AdwAlertDialog*, const char* response,
   g_object_unref(folder);
 }
 
+void OnCopyCommand(GtkButton* button, gpointer command) {
+  gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(button)),
+                         static_cast<const char*>(command));
+  gtk_button_set_label(button, "Copied");
+}
+
+// The command in a monospace box, with a button that copies it.
+GtkWidget* NewCommandBox(const char* command) {
+  GtkWidget* label = gtk_label_new(command);
+  gtk_label_set_selectable(GTK_LABEL(label), TRUE);
+  gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+  gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+  // A hyphen at a break would read as part of the command.
+  PangoAttrList* attributes = pango_attr_list_new();
+  pango_attr_list_insert(attributes, pango_attr_insert_hyphens_new(FALSE));
+  gtk_label_set_attributes(GTK_LABEL(label), attributes);
+  pango_attr_list_unref(attributes);
+  gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+  gtk_widget_set_hexpand(label, TRUE);
+  gtk_widget_set_focusable(label, FALSE);
+  gtk_widget_add_css_class(label, "monospace");
+  GtkWidget* copy = gtk_button_new_with_label("Copy");
+  gtk_widget_set_valign(copy, GTK_ALIGN_CENTER);
+  g_signal_connect(copy, "clicked", G_CALLBACK(OnCopyCommand),
+                   const_cast<char*>(command));
+  GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+  gtk_widget_add_css_class(box, "card");
+  gtk_widget_set_margin_top(box, 6);
+  gtk_widget_set_margin_start(label, 12);
+  gtk_widget_set_margin_top(label, 8);
+  gtk_widget_set_margin_bottom(label, 8);
+  gtk_widget_set_margin_end(copy, 8);
+  gtk_box_append(GTK_BOX(box), label);
+  gtk_box_append(GTK_BOX(box), copy);
+  return box;
+}
+
 int ShowDialog(std::string_view requested_message,
                const char* heading = "Mapleblox",
                const char* response_label = "Close",
-               std::string_view log_folder = {}) {
+               std::string_view log_folder = {},
+               std::string_view details = {},
+               const char* command = nullptr) {
   if (!InitializeUi(UiStyle::kDialog)) {
     return EXIT_FAILURE;
   }
@@ -247,6 +254,24 @@ int ShowDialog(std::string_view requested_message,
   AdwAlertDialog* alert = ADW_ALERT_DIALOG(dialog);
   // The narrow layout caps the width near 370 px and ignores the setting.
   adw_alert_dialog_set_prefer_wide_layout(alert, TRUE);
+  if (!details.empty()) {
+    gchar* details_text = g_utf8_make_valid(
+        details.data(), static_cast<gssize>(details.size()));
+    GtkWidget* details_label = gtk_label_new(details_text);
+    g_free(details_text);
+    GtkLabel* label = GTK_LABEL(details_label);
+    gtk_label_set_selectable(label, TRUE);
+    gtk_label_set_wrap(label, TRUE);
+    gtk_label_set_wrap_mode(label, PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_xalign(label, 0.0f);
+    gtk_widget_set_focusable(details_label, FALSE);
+    gtk_widget_add_css_class(details_label, "monospace");
+    gtk_widget_add_css_class(details_label, "mocktail-failure-details");
+    adw_alert_dialog_set_extra_child(alert, details_label);
+  } else if (command != nullptr && *command != '\0' &&
+             g_utf8_validate(command, -1, nullptr)) {
+    adw_alert_dialog_set_extra_child(alert, NewCommandBox(command));
+  }
   if (!state.log_folder.empty() &&
       g_utf8_validate(state.log_folder.c_str(), -1, nullptr)) {
     adw_alert_dialog_add_response(alert, "logs", "Open Log Folder");
@@ -332,37 +357,30 @@ void PresentProgressWindow(ProgressState* state, std::string_view message) {
   state->window = GTK_WINDOW(g_object_ref_sink(window_widget));
   gtk_widget_add_css_class(window_widget, "mocktail-update-progress");
   gtk_window_set_title(state->window, "Mapleblox");
-  gtk_window_set_default_size(state->window, 470, 640);
+  gtk_window_set_default_size(state->window, 460, 420);
 
   GtkWidget* toolbar_widget = adw_toolbar_view_new();
   auto* toolbar = ADW_TOOLBAR_VIEW(toolbar_widget);
   GtkWidget* header_widget = adw_header_bar_new();
-  adw_header_bar_set_show_title(ADW_HEADER_BAR(header_widget), FALSE);
+  adw_header_bar_set_title_widget(ADW_HEADER_BAR(header_widget),
+                                  adw_window_title_new("Mapleblox", ""));
   adw_toolbar_view_add_top_bar(toolbar, header_widget);
 
-  GtkWidget* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 34);
-  gtk_widget_add_css_class(content, "mocktail-update-progress-content");
-  gtk_widget_set_halign(content, GTK_ALIGN_CENTER);
-  gtk_widget_set_valign(content, GTK_ALIGN_CENTER);
-  gtk_widget_set_hexpand(content, TRUE);
-  gtk_widget_set_vexpand(content, TRUE);
-
+  GtkWidget* page_widget = adw_status_page_new();
+  state->page = ADW_STATUS_PAGE(page_widget);
+  gtk_widget_add_css_class(page_widget, "compact");
+  adw_status_page_set_icon_name(state->page,
+                                mocktail::platform::kApplicationId);
   const std::string valid_message = ValidProgressMessage(message);
-  GtkWidget* label_widget = gtk_label_new(valid_message.c_str());
-  state->label = GTK_LABEL(label_widget);
-  gtk_widget_add_css_class(label_widget, "mocktail-update-progress-label");
-  gtk_label_set_justify(state->label, GTK_JUSTIFY_CENTER);
-  gtk_label_set_wrap(state->label, TRUE);
-  gtk_label_set_max_width_chars(state->label, 32);
-  gtk_box_append(GTK_BOX(content), label_widget);
-
+  adw_status_page_set_title(state->page, valid_message.c_str());
+  adw_status_page_set_description(state->page,
+                                  "Roblox opens when this finishes.");
   GtkWidget* spinner = adw_spinner_new();
-  gtk_widget_add_css_class(spinner, "mocktail-update-progress-spinner");
   gtk_widget_set_halign(spinner, GTK_ALIGN_CENTER);
-  gtk_widget_set_size_request(spinner, 64, 64);
-  gtk_box_append(GTK_BOX(content), spinner);
+  gtk_widget_set_size_request(spinner, 32, 32);
+  adw_status_page_set_child(state->page, spinner);
 
-  adw_toolbar_view_set_content(toolbar, content);
+  adw_toolbar_view_set_content(toolbar, page_widget);
   adw_window_set_content(ADW_WINDOW(window_widget), toolbar_widget);
   g_signal_connect(state->window, "close-request",
                    G_CALLBACK(OnProgressWindowClose), state);
@@ -398,7 +416,7 @@ gboolean OnProgressPacket(gint descriptor, GIOCondition condition,
   if (state->window == nullptr) {
     PresentProgressWindow(state, message);
   } else {
-    gtk_label_set_text(state->label, message.c_str());
+    adw_status_page_set_title(state->page, message.c_str());
   }
   return G_SOURCE_CONTINUE;
 }
@@ -429,9 +447,17 @@ int MonitorProgress() {
   return EXIT_SUCCESS;
 }
 
+int ShowFailure(const std::string& message, const std::string& log_folder,
+                const std::string& session_log) {
+  const std::string details = mocktail::runtime::FailureReasonFromLog(
+      mocktail::runtime::ReadSettledLogTail(session_log));
+  return ShowDialog(message, "Mapleblox", "Close", log_folder, details);
+}
+
 int MonitorParent() {
   std::string message(kDefaultMessage);
   std::string log_folder;
+  std::string session_log;
   char packet[kMaximumPacketBytes];
   while (true) {
     const ssize_t received = recv(STDIN_FILENO, packet, sizeof(packet), 0);
@@ -439,7 +465,7 @@ int MonitorParent() {
       continue;
     }
     if (received <= 0) {
-      return ShowDialog(message, "Mapleblox", "Close", log_folder);
+      return ShowFailure(message, log_folder, session_log);
     }
     const std::string_view payload(packet + 1,
                                    static_cast<std::size_t>(received - 1));
@@ -450,8 +476,11 @@ int MonitorParent() {
       case kLogFolderPacket:
         log_folder.assign(payload);
         break;
+      case kSessionLogPacket:
+        session_log.assign(payload);
+        break;
       case kFailurePacket:
-        return ShowDialog(message, "Mapleblox", "Close", log_folder);
+        return ShowFailure(message, log_folder, session_log);
       case kSuccessPacket:
         return EXIT_SUCCESS;
       default:
@@ -472,8 +501,11 @@ int main(int argc, char* argv[]) {
   if (argc == 3 && std::string_view(argv[1]) == "--message") {
     return ShowDialog(argv[2]);
   }
-  if (argc == 3 && std::string_view(argv[1]) == "--warning") {
-    return ShowDialog(argv[2], "Signed out", "Continue");
+  if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--warning") {
+    return ShowDialog(argv[2], argc == 4 ? argv[3] : "Signed out", "Continue");
+  }
+  if (argc == 5 && std::string_view(argv[1]) == "--warning") {
+    return ShowDialog(argv[2], argv[3], "Close", {}, {}, argv[4]);
   }
   if (argc == 6 && std::string_view(argv[1]) == "--question") {
     return AskQuestion(argv[2], argv[3], argv[4], argv[5]);

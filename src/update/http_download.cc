@@ -17,6 +17,8 @@
 #include <mutex>
 #include <string>
 
+#include "compat/host_ca_bundle.h"
+#include "update/file_lock.h"
 #include "update/payload_integrity.h"
 #include "update/state_file.h"
 
@@ -112,6 +114,7 @@ constexpr curl_off_t kMebibyte = 1024 * 1024;
 
 struct TransferProgress {
   int descriptor = -1;
+  std::string label;
   curl_off_t resumed_bytes = 0;
   std::chrono::steady_clock::time_point reported_at{};
   curl_off_t reported_bytes = 0;
@@ -143,7 +146,8 @@ int ReportTransferProgress(void* opaque, curl_off_t expected, curl_off_t now,
   const curl_off_t total =
       expected > 0 ? progress->resumed_bytes + expected : 0;
   std::string message =
-      "Downloading Roblox... " + std::to_string(received / kMebibyte) + " MiB";
+      "Downloading " + progress->label + "... " +
+      std::to_string(received / kMebibyte) + " MiB";
   if (total > 0) {
     message += " / " + std::to_string(total / kMebibyte) + " MiB (" +
                std::to_string(received * 100 / total) + "%)";
@@ -334,6 +338,14 @@ std::size_t WriteFileBytes(char* data, std::size_t size, std::size_t count,
   return bytes;
 }
 
+bool SetCaBundle(CURL* handle, const HttpTransferRequest& request) {
+  const std::string ca_bundle = request.ca_bundle.empty()
+                                    ? compat::FindHostCaBundle()
+                                    : request.ca_bundle.string();
+  return ca_bundle.empty() ||
+         curl_easy_setopt(handle, CURLOPT_CAINFO, ca_bundle.c_str()) == CURLE_OK;
+}
+
 bool Configure(CURL* handle, const HttpTransferRequest& request,
                std::string_view url, curl_slist* headers,
                std::array<char, CURL_ERROR_SIZE>* error_buffer) {
@@ -358,9 +370,7 @@ bool Configure(CURL* handle, const HttpTransferRequest& request,
                           "Mapleblox-native-updater/1") == CURLE_OK &&
          curl_easy_setopt(handle, CURLOPT_ERRORBUFFER, error_buffer->data()) ==
              CURLE_OK &&
-         (request.ca_bundle.empty() ||
-          curl_easy_setopt(handle, CURLOPT_CAINFO, request.ca_bundle.c_str()) ==
-              CURLE_OK) &&
+         SetCaBundle(handle, request) &&
          (headers == nullptr ||
           curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers) == CURLE_OK);
 }
@@ -499,6 +509,7 @@ HttpDownloadResult DownloadFileAttempt(const HttpTransferRequest& request,
   }
   TransferProgress progress;
   progress.descriptor = progress_fd;
+  progress.label = request.progress_label;
   progress.resumed_bytes = static_cast<curl_off_t>(existing);
   std::string current = request.url;
   for (int redirect = 0; redirect <= request.maximum_redirects; ++redirect) {
@@ -777,8 +788,11 @@ HttpDownloadResult DownloadFile(const HttpTransferRequest& request,
     }
   } lock{open((destination.string() + ".lock").c_str(),
               O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)};
-  if (lock.descriptor < 0 || flock(lock.descriptor, LOCK_EX) != 0) {
-    result.error = "cannot lock HTTPS download";
+  std::string lock_error = "cannot open HTTPS download lock";
+  if (lock.descriptor < 0 ||
+      !LockExclusiveWithin(lock.descriptor, std::chrono::minutes(10),
+                           "Roblox download lock", &lock_error)) {
+    result.error = lock_error;
     return result;
   }
   const int attempts =
@@ -794,7 +808,8 @@ HttpDownloadResult DownloadFile(const HttpTransferRequest& request,
       }
       return result;
     }
-    PublishMessage(progress_fd, "Retrying Roblox download...");
+    PublishMessage(progress_fd,
+                   "Retrying " + request.progress_label + " download...");
     Sleep(request.retry_delay_ms * attempt);
   }
   std::filesystem::rename(temporary, destination, filesystem_error);

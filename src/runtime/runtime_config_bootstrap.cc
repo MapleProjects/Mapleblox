@@ -129,6 +129,9 @@ input:
   # plugins. The desktop draws a game's own cursor instead of Roblox; the
   # shift lock cursor stays Roblox's. Most people should leave this off.
   hardware_cursor: false
+  # Whole number from 0 to 50 (default: 5): how far a controller stick moves,
+  # in percent, before it counts. 0 turns the deadzone off.
+  controller_deadzone: 5
 
 overlay:
   # Boolean (default: false): show the game server's location for a few
@@ -193,7 +196,10 @@ integrations:
     #   large_text: "{place_name}"
     #   small: roblox_small
     #   small_text: Roblox
-    # Advanced: overrides the application bundled by the package maintainer.
+    # nightcap (default) or roblox: which Discord app shows your activity.
+    # Roblox's app has no asset keys, so only image URLs show with it.
+    # app: nightcap
+    # Advanced: your own Discord application. It replaces app.
     # application_id: 123456789012345678
 
 window:
@@ -234,9 +240,11 @@ updates:
   # accepted values resolve the provider chain, which currently starts with
   # APKPure. Supported values: auto, apk-pure.
   source: apk-pure
-  # Reserved for desktop update integrations. `mocktail_updater` itself never
-  # launches another process after changing the active payload.
-  launch_after_update: false
+  # String (default: auto): Nightcap's own updates. auto checks GitHub at
+  # most every 6 hours and an AppImage installs a new release by itself;
+  # notify only checks; off never asks GitHub. A Roblox build that needs
+  # a newer Nightcap still shows the update dialog.
+  nightcap: auto
 )yaml";
 
 std::string ErrorMessage(std::string_view action, int error_number) {

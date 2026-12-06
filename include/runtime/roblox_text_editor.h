@@ -32,6 +32,10 @@ struct RobloxTextFocusSession {
   int32_t text_input_type = 0;
   int32_t return_key_type = 0;
   bool text_wrapped = false;
+  int32_t padding_left = 0;
+  int32_t padding_top = 0;
+  int32_t padding_right = 0;
+  int32_t padding_bottom = 0;
 };
 
 // Non-text properties returned by NativeGLInterface.nativeGetTextBoxInfo.
@@ -53,6 +57,10 @@ struct RobloxTextFocusProperties {
   int32_t text_input_type = 0;
   int32_t return_key_type = 0;
   bool text_wrapped = false;
+  int32_t padding_left = 0;
+  int32_t padding_top = 0;
+  int32_t padding_right = 0;
+  int32_t padding_bottom = 0;
 };
 
 enum class RobloxTextDisplayEvent { kShow, kUpdate, kHide };
@@ -74,6 +82,10 @@ struct RobloxTextDisplayUpdate {
   int32_t font = 0;
   int32_t text_input_type = 0;
   bool text_wrapped = false;
+  int32_t padding_left = 0;
+  int32_t padding_top = 0;
+  int32_t padding_right = 0;
+  int32_t padding_bottom = 0;
   const char* utf8 = nullptr;
   std::size_t utf8_size = 0;
   int32_t cursor_utf16 = 0;
@@ -156,7 +168,8 @@ class RobloxTextEditor final {
                                         bool extend_selection);
   RobloxTextEditResult SelectAllLocked();
   RobloxTextEditResult CopySelectionLocked(bool cut);
-  RobloxTextEditResult PasteLocked();
+  RobloxTextEditResult PasteLocked(const Status& clipboard_status,
+                                   std::string* clipboard_text);
   RobloxTextEditResult FinishLocked();
   RobloxTextEditResult ReleaseLocked();
   Status SyncLocked();

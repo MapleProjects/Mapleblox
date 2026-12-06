@@ -70,10 +70,40 @@ thread_local mocktail::audio::FmodThreadFloatingPointMode g_thread_audio_fp_mode
 // owner registered so discarding that candidate cannot disable the VM that
 // the runtime retained. Access is serialized by g_jni_state_mutex.
 std::vector<VM*> g_live_vms;
+// Bumped under g_jni_state_mutex whenever g_live_vms changes, so each thread
+// can answer CurrentVM from its cache instead of taking the global JNI lock
+// on every call.
+std::atomic<std::uint64_t> g_live_vms_generation{1};
+
+struct VmLookupCache {
+  std::uint64_t generation = 0;
+  const VM* thread_vm = nullptr;
+  VM* current = nullptr;
+  bool thread_vm_live = false;
+};
+thread_local VmLookupCache t_vm_lookup;
 
 bool IsLiveVmLocked(const VM* vm) {
   return std::find(g_live_vms.begin(), g_live_vms.end(), vm) !=
          g_live_vms.end();
+}
+
+const VmLookupCache& LookupVm() {
+  if (t_vm_lookup.generation ==
+          g_live_vms_generation.load(std::memory_order_acquire) &&
+      t_vm_lookup.thread_vm == g_thread_vm_instance) {
+    return t_vm_lookup;
+  }
+  std::lock_guard<std::recursive_mutex> lock(g_jni_state_mutex);
+  t_vm_lookup.generation =
+      g_live_vms_generation.load(std::memory_order_relaxed);
+  t_vm_lookup.thread_vm = g_thread_vm_instance;
+  t_vm_lookup.thread_vm_live = IsLiveVmLocked(g_thread_vm_instance);
+  t_vm_lookup.current =
+      t_vm_lookup.thread_vm_live
+          ? g_thread_vm_instance
+          : (g_live_vms.empty() ? nullptr : g_live_vms.back());
+  return t_vm_lookup;
 }
 
 bool JniVmTraceEnabled() {
@@ -81,13 +111,7 @@ bool JniVmTraceEnabled() {
   return enabled;
 }
 
-VM* CurrentVM() {
-  std::lock_guard<std::recursive_mutex> lock(g_jni_state_mutex);
-  if (IsLiveVmLocked(g_thread_vm_instance)) {
-    return g_thread_vm_instance;
-  }
-  return g_live_vms.empty() ? nullptr : g_live_vms.back();
-}
+VM* CurrentVM() { return LookupVm().current; }
 
 PlatformIdentity CurrentPlatformIdentity() {
   VM* vm = CurrentVM();
@@ -95,8 +119,7 @@ PlatformIdentity CurrentPlatformIdentity() {
 }
 
 bool IsThreadLocalEnvValid() {
-  std::lock_guard<std::recursive_mutex> lock(g_jni_state_mutex);
-  return IsLiveVmLocked(g_thread_vm_instance) &&
+  return LookupVm().thread_vm_live &&
          g_thread_local_env == &g_thread_env_storage &&
          g_thread_local_env->functions != nullptr;
 }
@@ -1729,6 +1752,10 @@ jobject MakeNativeTextBoxInfoObject() {
   SetBooleanFieldRaw(object, "secureTextEntry", JNI_FALSE);
   SetBooleanFieldRaw(object, "showKeyboard", JNI_FALSE);
   SetBooleanFieldRaw(object, "editable", JNI_FALSE);
+  SetFloatFieldRaw(object, "paddingLeft", 0.0f);
+  SetFloatFieldRaw(object, "paddingTop", 0.0f);
+  SetFloatFieldRaw(object, "paddingRight", 0.0f);
+  SetFloatFieldRaw(object, "paddingBottom", 0.0f);
   return object;
 }
 
@@ -2429,21 +2456,36 @@ constexpr char kRobloxNativeHelperClass[] =
     "com/roblox/client/startup/NativeHelper";
 constexpr char kRobloxShowKeyboardSignature[] =
     "(JZ[BLcom/roblox/engine/jni/model/NativeTextBoxInfo;)V";
-constexpr char kRobloxLegacyTextBoxInfoConstructor[] = "(FFFFFZIIIIIIZZ)V";
-constexpr char kRobloxTextBoxInfoConstructor[] = "(FFFFFZIIIIIIZZZ)V";
+constexpr char kRobloxTextBoxInfoBasePrefix[] = "(FFFFFZIIIIIIZZ";
+constexpr std::size_t kRobloxTextBoxInfoBasePrefixLength =
+    sizeof(kRobloxTextBoxInfoBasePrefix) - 1;
 
 bool IsRobloxTextBoxInfoConstructor(jmethodID method_id) {
   if (MethodOf(method_id) != JniMethod::kConstructor) {
     return false;
   }
   const char* signature = MethodSignature(method_id);
-  return std::strcmp(signature, kRobloxLegacyTextBoxInfoConstructor) == 0 ||
-         std::strcmp(signature, kRobloxTextBoxInfoConstructor) == 0;
+  const std::size_t length = std::strlen(signature);
+  // Matches legacy (FFFFFZIIIIIIZZ)V, editable (FFFFFZIIIIIIZZZ)V,
+  // UIPadding (FFFFFZIIIIIIZZZFFFF)V, and any future overload that only
+  // appends trailing fields after the 14 base arguments.
+  return length >= kRobloxTextBoxInfoBasePrefixLength + 2 &&
+         std::strncmp(signature, kRobloxTextBoxInfoBasePrefix,
+                      kRobloxTextBoxInfoBasePrefixLength) == 0 &&
+         signature[length - 2] == ')' && signature[length - 1] == 'V';
 }
 
 bool HasRobloxTextBoxEditableArgument(jmethodID method_id) {
-  return std::strcmp(MethodSignature(method_id),
-                     kRobloxTextBoxInfoConstructor) == 0;
+  const char* signature = MethodSignature(method_id);
+  return IsRobloxTextBoxInfoConstructor(method_id) &&
+         signature[kRobloxTextBoxInfoBasePrefixLength] == 'Z';
+}
+
+bool HasRobloxTextBoxPaddingArguments(jmethodID method_id) {
+  const char* signature = MethodSignature(method_id);
+  return IsRobloxTextBoxInfoConstructor(method_id) &&
+         std::strncmp(signature + kRobloxTextBoxInfoBasePrefixLength, "ZFFFF",
+                      5) == 0;
 }
 
 void ClearSensitiveString(std::string* value) {
@@ -2542,6 +2584,10 @@ bool SnapshotRobloxTextInputShow(jlong text_box, jboolean show_native_input,
   snapshot.info.manual_focus_release =
       BooleanFieldValue(info_object, "manualFocusRelease");
   snapshot.info.text_wrapped = BooleanFieldValue(info_object, "textWrapped");
+  snapshot.info.padding_left = FloatFieldValue(info_object, "paddingLeft");
+  snapshot.info.padding_top = FloatFieldValue(info_object, "paddingTop");
+  snapshot.info.padding_right = FloatFieldValue(info_object, "paddingRight");
+  snapshot.info.padding_bottom = FloatFieldValue(info_object, "paddingBottom");
   *request = std::move(snapshot);
   return true;
 }
@@ -4151,6 +4197,16 @@ jobject ConstructObjectV(jclass clazz, jmethodID methodID, va_list args) {
       SetBooleanFieldRaw(object, "editable",
                          static_cast<jboolean>(va_arg(args, jint)));
     }
+    if (HasRobloxTextBoxPaddingArguments(methodID)) {
+      SetFloatFieldRaw(object, "paddingLeft",
+                       static_cast<jfloat>(va_arg(args, double)));
+      SetFloatFieldRaw(object, "paddingTop",
+                       static_cast<jfloat>(va_arg(args, double)));
+      SetFloatFieldRaw(object, "paddingRight",
+                       static_cast<jfloat>(va_arg(args, double)));
+      SetFloatFieldRaw(object, "paddingBottom",
+                       static_cast<jfloat>(va_arg(args, double)));
+    }
   } else if (object_class->GetName() ==
                  "com/roblox/engine/jni/model/NativeTextBoxInfo" &&
              MethodOf(methodID) == JniMethod::kConstructor &&
@@ -4158,8 +4214,9 @@ jobject ConstructObjectV(jclass clazz, jmethodID methodID, va_list args) {
                  MethodSignature(methodID),
                  "(Lcom/roblox/engine/jni/model/NativeTextBoxInfo;)V") == 0) {
     const jobject source = va_arg(args, jobject);
-    constexpr const char *kFloatFields[] = {"x", "y", "width", "height",
-                                            "fontSize"};
+    constexpr const char *kFloatFields[] = {
+        "x",           "y",          "width",        "height",     "fontSize",
+        "paddingLeft", "paddingTop", "paddingRight", "paddingBottom"};
     for (const char *field : kFloatFields) {
       SetFloatFieldRaw(object, field, FloatFieldValue(source, field));
     }
@@ -4233,6 +4290,12 @@ jobject ConstructObjectA(jclass clazz, jmethodID methodID, const jvalue *args) {
     if (HasRobloxTextBoxEditableArgument(methodID)) {
       SetBooleanFieldRaw(object, "editable", args[14].z);
     }
+    if (HasRobloxTextBoxPaddingArguments(methodID)) {
+      SetFloatFieldRaw(object, "paddingLeft", args[15].f);
+      SetFloatFieldRaw(object, "paddingTop", args[16].f);
+      SetFloatFieldRaw(object, "paddingRight", args[17].f);
+      SetFloatFieldRaw(object, "paddingBottom", args[18].f);
+    }
   } else if (object_class->GetName() ==
                  "com/roblox/engine/jni/model/NativeTextBoxInfo" &&
              MethodOf(methodID) == JniMethod::kConstructor &&
@@ -4240,8 +4303,9 @@ jobject ConstructObjectA(jclass clazz, jmethodID methodID, const jvalue *args) {
                  MethodSignature(methodID),
                  "(Lcom/roblox/engine/jni/model/NativeTextBoxInfo;)V") == 0) {
     const jobject source = args[0].l;
-    constexpr const char *kFloatFields[] = {"x", "y", "width", "height",
-                                            "fontSize"};
+    constexpr const char *kFloatFields[] = {
+        "x",           "y",          "width",        "height",     "fontSize",
+        "paddingLeft", "paddingTop", "paddingRight", "paddingBottom"};
     for (const char *field : kFloatFields) {
       SetFloatFieldRaw(object, field, FloatFieldValue(source, field));
     }
@@ -4401,6 +4465,7 @@ VM::VM() {
   InitJNIFunctionTables();
   std::lock_guard<std::recursive_mutex> lock(g_jni_state_mutex);
   g_live_vms.push_back(this);
+  g_live_vms_generation.fetch_add(1, std::memory_order_release);
 }
 
 VM::~VM() {
@@ -4408,6 +4473,7 @@ VM::~VM() {
     std::lock_guard<std::recursive_mutex> lock(g_jni_state_mutex);
     g_live_vms.erase(std::remove(g_live_vms.begin(), g_live_vms.end(), this),
                     g_live_vms.end());
+    g_live_vms_generation.fetch_add(1, std::memory_order_release);
     if (g_thread_vm_instance == this) {
       g_thread_audio_fp_mode.Restore();
       g_thread_vm_instance = nullptr;

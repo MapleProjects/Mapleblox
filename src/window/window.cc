@@ -13,8 +13,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -26,6 +28,7 @@
 #include "mocktail/platform/sdl_event_converter.h"
 #include "mocktail/platform/sdl_window_icon.h"
 #include "runtime/memory_limit.h"
+#include "runtime/owned_pthread.h"
 #include "runtime/stall_recorder.h"
 #include "window/host_surface_commit_gate.h"
 #include "window/input_pump_pacer.h"
@@ -138,6 +141,7 @@ struct WindowState {
   int height = 720;
   bool initialised = false;
   bool quit_requested = false;
+  std::string quit_failure;
   // Written on the main thread. The render thread reads it to decide whether
   // to ask for the window to be shown.
   std::atomic<bool> visible{false};
@@ -159,11 +163,23 @@ struct WindowState {
 };
 
 static WindowState g_state;
+
+static void QuitBecause(std::string reason) {
+  if (g_state.quit_failure.empty()) {
+    g_state.quit_failure = std::move(reason);
+  }
+  g_state.quit_requested = true;
+}
 static std::atomic<int> g_real_swap_count{0};
 // Set by the render thread at its first frame; the main thread shows the
 // window, because SDL window calls belong to the main thread.
 static std::atomic<bool> g_show_window_requested{false};
 static std::atomic<uint64_t> g_first_present_ticks_ns{0};
+// Event-pump thread only.
+static bool g_first_present_announced = false;
+static std::mutex g_first_present_listener_mutex;
+static FirstPresentListener g_first_present_listener = nullptr;
+static void* g_first_present_listener_context = nullptr;
 static InputPumpPacer g_input_pump_pacer;
 static PresentLifecycleGate g_present_lifecycle;
 static VulkanPresentProgressGate g_vulkan_present_progress_gate;
@@ -668,10 +684,12 @@ bool ConfigureGraphicsBackendBeforeSDL() {
   SDL_SetHint(SDL_HINT_VIDEO_FORCE_EGL, "1");
 
   if (ShouldUseAngleVulkanBackend() || ShouldUseNativeVulkanBackend()) {
+    setenv("DISABLE_LAYER_MESA_ANTI_LAG", "1", 0);
+  }
+  if (ShouldUseAngleVulkanBackend()) {
     // Mesa's implicit device selector can crash in the Android Vulkan path;
     // its supported opt-out is NODEVICE_SELECT=1.
     setenv("NODEVICE_SELECT", "1", 0);
-    setenv("DISABLE_LAYER_MESA_ANTI_LAG", "1", 0);
   }
 
   const VideoDriverChoice video_driver_choice =
@@ -1213,17 +1231,25 @@ bool Init(int width, int height, const char* title) {
     }
     const char* active_video_driver = SDL_GetCurrentVideoDriver();
     if (DirectVulkanWindowRequiresInitialSync(
-            active_video_driver != nullptr ? active_video_driver : "") &&
-        !SDL_SyncWindow(g_state.sdl_window)) {
-      fprintf(stderr,
-              "  [window] SDL_SyncWindow timed out waiting for the initial "
-              "Wayland configure\n");
-      SDL_DestroyWindow(g_state.sdl_window);
-      g_state.sdl_window = nullptr;
-      SDL_Quit();
-      g_state.direct_vulkan = false;
-      g_state.initialised = false;
-      return false;
+            active_video_driver != nullptr ? active_video_driver : "")) {
+      // A busy compositor or a workspace rule (Sway, Hyprland) can delay the
+      // first configure past one sync; a late configure still reaches the
+      // surface lifecycle, so keep going rather than abort the launch.
+      constexpr int kInitialSyncAttempts = 3;
+      bool synced = false;
+      for (int attempt = 0; attempt < kInitialSyncAttempts && !synced;
+           ++attempt) {
+        synced = SDL_SyncWindow(g_state.sdl_window);
+        if (!synced) {
+          SDL_PumpEvents();
+        }
+      }
+      if (!synced) {
+        fprintf(stderr,
+                "  [window] SDL_SyncWindow timed out %d times waiting for the "
+                "initial Wayland configure; continuing\n",
+                kInitialSyncAttempts);
+      }
     }
     int pixel_width = 0;
     int pixel_height = 0;
@@ -1579,19 +1605,33 @@ void MaybeLogProcessSample(std::uint64_t now_ns) {
           due, now_ns + kProcessSampleIntervalNs, std::memory_order_relaxed)) {
     return;
   }
-  const runtime::ProcessMemoryUsage usage = runtime::ReadCurrentProcessMemory();
-  if (!usage.valid) {
-    return;
-  }
-  fprintf(stderr,
-          "  [perf] process rss_mib=%llu swap_mib=%llu threads=%llu fds=%d\n",
-          static_cast<unsigned long long>(usage.resident_bytes >> 20),
-          static_cast<unsigned long long>(usage.swap_bytes >> 20),
-          static_cast<unsigned long long>(usage.threads),
-          runtime::CountOpenFileDescriptors());
+  // Skipped, not retried, when the thread can't start; the next one is 60 s out.
+  (void)runtime::StartDetachedThread([] {
+    const runtime::ProcessMemoryUsage usage =
+        runtime::ReadCurrentProcessMemory();
+    if (!usage.valid) {
+      return;
+    }
+    fprintf(stderr,
+            "  [perf] process rss_mib=%llu swap_mib=%llu threads=%llu fds=%d\n",
+            static_cast<unsigned long long>(usage.resident_bytes >> 20),
+            static_cast<unsigned long long>(usage.swap_bytes >> 20),
+            static_cast<unsigned long long>(usage.threads),
+            runtime::CountOpenFileDescriptors());
+  });
 }
 
 }  // namespace
+
+void SetFirstPresentListener(FirstPresentListener listener, void* context) {
+  std::lock_guard<std::mutex> lock(g_first_present_listener_mutex);
+  g_first_present_listener = listener;
+  g_first_present_listener_context = context;
+}
+
+void ClearFirstPresentListener() {
+  SetFirstPresentListener(nullptr, nullptr);
+}
 
 void RecordFirstPresentTime(int present_count) {
   if (present_count != 1) {
@@ -1652,6 +1692,12 @@ Status ResizeReadinessCompletionStatus() {
   return g_resize_readiness_gate == nullptr
              ? Status::Ok()
              : g_resize_readiness_gate->CompletionStatus();
+}
+
+Status QuitFailureStatus() {
+  return g_state.quit_failure.empty()
+             ? Status::Ok()
+             : Status::Error(StatusCode::kPlatformError, g_state.quit_failure);
 }
 WindowViewportSnapshot GetWindowViewportSnapshot() {
   WindowViewportSnapshot snapshot;
@@ -1766,6 +1812,12 @@ void HideForShutdown() {
   if (!SDL_HideWindow(g_state.sdl_window)) {
     fprintf(stderr, "  [window] hide for shutdown failed: %s\n",
             SDL_GetError());
+  }
+}
+
+void SetTitle(const char* title) {
+  if (g_state.sdl_window != nullptr) {
+    (void)SDL_SetWindowTitle(g_state.sdl_window, title);
   }
 }
 
@@ -1895,6 +1947,8 @@ bool SwapBuffers() {
         dlsym(RTLD_DEFAULT, "mocktail_text_overlay_query"));
     source.copy = reinterpret_cast<decltype(source.copy)>(
         dlsym(RTLD_DEFAULT, "mocktail_text_overlay_copy"));
+    source.query_layers = reinterpret_cast<decltype(source.query_layers)>(
+        dlsym(RTLD_DEFAULT, "nightcap_text_overlay_query_layers"));
     g_gles_text_overlay =
         std::make_unique<graphics::GlesTextOverlayCompositor>(source);
   }
@@ -2280,7 +2334,7 @@ void MaybeRequestFullscreenReadiness() {
     g_state.fullscreen_readiness_requested = true;
     g_state.fullscreen_readiness_present_baseline = present_count;
     if (!RequestFullscreenToggle("readiness")) {
-      g_state.quit_requested = true;
+      QuitBecause("The fullscreen readiness check could not enter fullscreen.");
     }
     return;
   }
@@ -2296,7 +2350,7 @@ void MaybeRequestFullscreenReadiness() {
   }
   g_state.fullscreen_readiness_return_requested = true;
   if (!RequestFullscreenToggle("readiness-return")) {
-    g_state.quit_requested = true;
+    QuitBecause("The fullscreen readiness check could not leave fullscreen.");
   }
 }
 
@@ -2313,7 +2367,8 @@ void MaybeRecoverVulkanSurface() {
   if (!recreate_status.ok()) {
     fprintf(stderr, "  [vulkan] surface recovery rejected: %s\n",
             recreate_status.message().c_str());
-    g_state.quit_requested = true;
+    QuitBecause("The game window's Vulkan surface could not be recreated: " +
+                recreate_status.message());
     return;
   }
   const WindowSurfaceSnapshot snapshot = g_window_surface_lifecycle.Snapshot();
@@ -2414,8 +2469,22 @@ void NotifyPointerRecenter() {
   g_platform_event_observer.Notify(event);
 }
 
+// The render thread only records the time; listeners run here, off it.
+void MaybeAnnounceFirstPresent() {
+  if (g_first_present_announced ||
+      g_first_present_ticks_ns.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+  g_first_present_announced = true;
+  std::lock_guard<std::mutex> lock(g_first_present_listener_mutex);
+  if (g_first_present_listener != nullptr) {
+    g_first_present_listener(g_first_present_listener_context);
+  }
+}
+
 bool PumpEvents() {
   ApplyShowWindowRequest();
+  MaybeAnnounceFirstPresent();
   MaybeSynchronizeRestoredFullscreenState();
   MaybeApplyRobloxFullscreenMenuRequest();
   MaybeApplyAndroidFullscreenRequest();
@@ -2522,7 +2591,8 @@ bool PumpEvents() {
       if (!surface_status.ok()) {
         fprintf(stderr, "  [window] surface event rejected: %s\n",
                 surface_status.message().c_str());
-        g_state.quit_requested = true;
+        QuitBecause("The game window rejected a size or display change: " +
+                    surface_status.message());
       } else {
         const bool fullscreen_transition =
             event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN ||
@@ -2532,7 +2602,9 @@ bool PumpEvents() {
           if (!refresh_status.ok()) {
             fprintf(stderr, "  [fullscreen] surface refresh rejected: %s\n",
                     refresh_status.message().c_str());
-            g_state.quit_requested = true;
+            QuitBecause("The game window could not refresh its surface after "
+                        "a fullscreen change: " +
+                        refresh_status.message());
           } else {
             fprintf(stderr,
                     "  [fullscreen] SDL transition committed state=%s "
@@ -2674,7 +2746,9 @@ uint64_t PaceInputPump() {
   const uint64_t delay_ns =
       g_input_pump_pacer.DelayBeforeNextPump(SDL_GetTicksNS());
   if (delay_ns != 0) {
-    SDL_DelayPrecise(delay_ns);
+    // Not SDL_DelayPrecise: it spins the last millisecond, up to a quarter
+    // of a core at 240 Hz. Input polling does not need that precision.
+    SDL_DelayNS(delay_ns);
   }
   return delay_ns;
 }
@@ -2753,6 +2827,7 @@ void Shutdown() {
   g_fullscreen_menu_request_gate.Reset();
   g_real_swap_count.store(0, std::memory_order_relaxed);
   g_first_present_ticks_ns.store(0, std::memory_order_relaxed);
+  g_first_present_announced = false;
   g_resize_readiness_gate.reset();
 }
 

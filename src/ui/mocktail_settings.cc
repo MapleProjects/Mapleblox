@@ -23,6 +23,7 @@
 #include "mocktail/platform/sdl_window_icon_data.h"
 #include "runtime/custom_font.h"
 #include "runtime/environment.h"
+#include "runtime/payload_update_preflight.h"
 #include "runtime/fleasion.h"
 #include "runtime/session_log.h"
 #include "runtime/roblox_cache.h"
@@ -31,9 +32,12 @@
 #include "runtime/single_instance_lock.h"
 #include "accessible_rows.h"
 #include "fflag_editor.h"
+#include "plugins_page.h"
 #include "icon_names.h"
+#include "ui/cursor_slots.h"
 #include "ui/settings_model.h"
 #include "ui/sky_pack.h"
+#include "ui/sound_slots.h"
 
 namespace {
 
@@ -56,8 +60,44 @@ using mocktail::ui::SettingsPage;
 
 using mocktail::platform::kApplicationId;
 
+// Night theme: always dark, neutral greys and one muted violet accent. Dialogs
+// read the same variables, so they match.
 constexpr char kWindowStyle[] = R"(
+:root {
+  --accent-bg-color: #5b4a9c; --accent-color: #a594e0; --accent-fg-color: #ffffff;
+  --window-bg-color: #1f1f23; --window-fg-color: #e6e6ea;
+  --view-bg-color: #1f1f23; --view-fg-color: #e6e6ea;
+  --headerbar-bg-color: #1f1f23; --headerbar-backdrop-color: #1f1f23;
+  --headerbar-fg-color: #e6e6ea;
+  --sidebar-bg-color: #242429; --sidebar-backdrop-color: #242429;
+  --sidebar-fg-color: #e6e6ea;
+  --card-bg-color: #26262b; --card-fg-color: #e6e6ea;
+  --popover-bg-color: #2a2a30; --popover-fg-color: #e6e6ea;
+  --dialog-bg-color: #26262b; --dialog-fg-color: #e6e6ea;
+}
 .navigation-sidebar > row { min-height: 44px; margin: 1px 6px; padding: 0 14px; }
+.navigation-sidebar > row:selected {
+  background-color: var(--accent-bg-color); color: #ffffff;
+}
+list.boxed-list, .card {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+}
+.version-pill {
+  border-radius: 99px; padding: 2px 10px; min-height: 0;
+  background-color: rgba(255, 255, 255, 0.07); font-size: smaller;
+}
+.version-pill .dot {
+  min-width: 6px; min-height: 6px; border-radius: 99px;
+  background-color: rgba(230, 230, 234, 0.4);
+}
+.version-pill.update { background-color: var(--accent-bg-color); color: #ffffff; }
+.version-pill.update .dot { background-color: #ffffff; }
+.about-name { font-size: 2em; font-weight: 700; }
+.about-version { color: rgba(230, 230, 234, 0.6); }
+.about-roblox {
+  border-radius: 99px; padding: 2px 12px; font-size: smaller;
+  background-color: rgba(255, 255, 255, 0.07);
+}
 .sidebar-title { font-size: 1.15em; text-shadow: 0 1px 2px alpha(black, 0.35); }
 .sidebar-logo { -gtk-icon-shadow: 0 1px 2px alpha(black, 0.35); }
 .notice-bar {
@@ -74,6 +114,12 @@ constexpr char kWindowStyle[] = R"(
 .status-badge.warn {
   background-color: alpha(@warning_color, 0.2); color: @warning_color;
 }
+.cursor-tile { padding: 4px 8px; }
+.cursor-well {
+  padding: 4px; border-radius: 8px;
+  background-color: alpha(@window_fg_color, 0.07);
+}
+.cursor-well.empty { padding: 12px; color: alpha(@window_fg_color, 0.45); }
 .status-badge.error {
   background-color: alpha(@error_color, 0.2); color: @error_color;
 }
@@ -97,6 +143,7 @@ struct Row {
   // A value the file holds that the row does not list. It is shown as one
   // more choice so opening the window never changes it.
   std::string unlisted;
+  std::string default_label;
   // Whether the choices have been put in the drop-down yet.
   bool choices_set = false;
   std::vector<DeviceChoice> devices;
@@ -105,6 +152,9 @@ struct Row {
   std::string shown;
   // The badge on an expander row that shows a status, such as Fleasion's.
   GtkWidget* badge = nullptr;
+  GtkWidget* sound_play = nullptr;
+  GtkWidget* sound_clear = nullptr;
+  bool sound_shown = false;
 };
 
 struct SettingsWindow {
@@ -153,6 +203,16 @@ struct SettingsWindow {
   std::filesystem::path roblox_data_lock;
   Row* cache = nullptr;
   GtkWidget* cache_button = nullptr;
+  Row* nightcap = nullptr;
+  GtkWidget* nightcap_button = nullptr;
+  GtkWidget* nightcap_command = nullptr;
+  bool nightcap_can_install = false;
+  // The newest release, once a check has found one; empty before.
+  std::string nightcap_latest;
+  GtkListBox* sidebar = nullptr;
+  GtkWidget* version_pill = nullptr;
+  GtkLabel* version_pill_label = nullptr;
+  std::string roblox_version;
   std::filesystem::path asset_overlay_dir;
   std::filesystem::path textures_dir;
   std::filesystem::path sky_library;
@@ -172,11 +232,18 @@ struct SettingsWindow {
   // locked until it ends.
   bool sky_busy = false;
   std::filesystem::path font_dir;
+  std::filesystem::path plugins_dir;
+  std::filesystem::path plugins_storage_dir;
   GtkWidget* font_clear = nullptr;
   GtkWidget* font_preview = nullptr;
   // Font files already added to Pango for the preview, by path and mtime.
   std::vector<std::string> font_previews;
   bool font_shown = false;
+  std::array<GtkWidget*, mocktail::ui::kCursorSlots.size()> cursor_images{};
+  GtkWidget* cursor_menu = nullptr;
+  mocktail::ui::CursorSlot cursor_slot = mocktail::ui::CursorSlot::kArrow;
+  bool cursor_shown = false;
+  GtkMediaStream* sound_player = nullptr;
 };
 
 std::string Text(std::string_view text) { return std::string(text); }
@@ -198,7 +265,10 @@ bool HideDescendant(GtkWidget* parent, const char* name) {
 void SetChoices(Row* row) {
   GtkStringList* labels = gtk_string_list_new(nullptr);
   for (const auto& choice : row->setting->choices) {
-    gtk_string_list_append(labels, Text(choice.label).c_str());
+    const bool relabel = choice.value.empty() && !row->default_label.empty();
+    const std::string label =
+        relabel ? row->default_label : Text(choice.label);
+    gtk_string_list_append(labels, label.c_str());
   }
   if (!row->unlisted.empty()) {
     gtk_string_list_append(labels, row->unlisted.c_str());
@@ -596,6 +666,54 @@ void RefreshFontRow(Row* row) {
   pango_attr_list_unref(attributes);
 }
 
+constexpr int kCursorTileSize = 32;
+
+void RefreshCursorRow(Row* row) {
+  SettingsWindow* window = row->window;
+  window->cursor_shown = true;
+  std::string yours;
+  for (std::size_t index = 0; index < mocktail::ui::kCursorSlots.size();
+       ++index) {
+    const mocktail::ui::CursorSlot slot = mocktail::ui::kCursorSlots[index];
+    GtkWidget* image = window->cursor_images[index];
+    GdkTexture* texture = nullptr;
+    const std::filesystem::path custom =
+        mocktail::ui::CustomCursor(window->asset_overlay_dir, slot);
+    if (!custom.empty()) {
+      if (!yours.empty()) yours += ", ";
+      yours += mocktail::ui::CursorSlotLabel(slot);
+      texture = gdk_texture_new_from_filename(custom.c_str(), nullptr);
+    }
+    if (texture != nullptr) {
+      gtk_image_set_from_paintable(GTK_IMAGE(image), GDK_PAINTABLE(texture));
+      gtk_image_set_pixel_size(GTK_IMAGE(image), kCursorTileSize);
+      g_object_unref(texture);
+      gtk_widget_remove_css_class(image, "empty");
+    } else {
+      gtk_image_set_from_icon_name(GTK_IMAGE(image),
+                                   custom.empty() ? "list-add-symbolic"
+                                                  : "image-missing-symbolic");
+      gtk_image_set_pixel_size(GTK_IMAGE(image), kCursorTileSize / 2);
+      gtk_widget_add_css_class(image, "empty");
+    }
+  }
+  SetRowText(row->widget, row->setting->title,
+             yours.empty() ? "Roblox's cursors" : "Yours: " + yours);
+}
+
+void RefreshSoundRow(Row* row) {
+  row->sound_shown = true;
+  const std::optional<mocktail::ui::SoundSlot> slot =
+      mocktail::ui::SoundSlotForKey(row->setting->key);
+  const bool custom =
+      slot && !mocktail::ui::CustomSound(row->window->asset_overlay_dir, *slot)
+                   .empty();
+  SetRowText(row->widget, row->setting->title,
+             custom ? "Your sound" : "Roblox's sound");
+  gtk_widget_set_visible(row->sound_play, custom);
+  gtk_widget_set_visible(row->sound_clear, custom);
+}
+
 // Shows the file's value in `row`. With `keep_edit`, text typed into the row
 // and not saved yet is left alone.
 void RefreshRow(Row* row, bool keep_edit) {
@@ -615,9 +733,12 @@ void RefreshRow(Row* row, bool keep_edit) {
     case SettingKind::kChoice: {
       const std::size_t index = ChoiceIndex(setting, value);
       std::string unlisted = index == kNoChoice ? value : std::string();
-      // The list changes only when the unlisted value does.
-      if (!row->choices_set || unlisted != row->unlisted) {
+      std::string default_label =
+          row->window->document.DefaultChoiceLabel(setting);
+      if (!row->choices_set || unlisted != row->unlisted ||
+          default_label != row->default_label) {
         row->unlisted = std::move(unlisted);
+        row->default_label = std::move(default_label);
         row->choices_set = true;
         SetChoices(row);
       }
@@ -671,9 +792,16 @@ void RefreshRow(Row* row, bool keep_edit) {
       // Reading the font file costs too much for every save.
       if (!row->window->font_shown) RefreshFontRow(row);
       break;
+    case SettingKind::kCursor:
+      if (!row->window->cursor_shown) RefreshCursorRow(row);
+      break;
+    case SettingKind::kSound:
+      if (!row->sound_shown) RefreshSoundRow(row);
+      break;
     case SettingKind::kEditor:
     case SettingKind::kFolder:
     case SettingKind::kCache:
+    case SettingKind::kNightcapRelease:
       break;
   }
 }
@@ -1562,6 +1690,202 @@ void OnClearFont(GtkButton*, gpointer user_data) {
   OnFontChanged(row);
 }
 
+void OnCursorChanged(Row* row) {
+  SettingsWindow* window = row->window;
+  window->document.ForgetUndo();
+  OnChangeSaved(window, false);
+  gtk_widget_set_visible(window->undo, FALSE);
+  RefreshCursorRow(row);
+}
+
+mocktail::ui::CursorSlot CursorSlotOf(gpointer object) {
+  return static_cast<mocktail::ui::CursorSlot>(
+      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(object), "slot")));
+}
+
+void OnCursorPicked(GObject* source, GAsyncResult* result,
+                    gpointer user_data) {
+  Row* row = static_cast<Row*>(user_data);
+  SettingsWindow* window = row->window;
+  GError* error = nullptr;
+  GFile* file =
+      gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, &error);
+  const std::filesystem::path picked = PickedPath(row, file, error);
+  if (picked.empty()) return;
+  std::string failure;
+  if (!mocktail::ui::InstallCursor(picked, window->asset_overlay_dir,
+                                   CursorSlotOf(source), &failure)) {
+    ShowError(window, failure);
+    return;
+  }
+  OnCursorChanged(row);
+}
+
+void OnChooseCursor(GtkButton* button, gpointer user_data) {
+  Row* row = static_cast<Row*>(user_data);
+  const mocktail::ui::CursorSlot slot = CursorSlotOf(button);
+  GtkFileDialog* dialog = gtk_file_dialog_new();
+  g_object_set_data(G_OBJECT(dialog), "slot",
+                    GINT_TO_POINTER(static_cast<int>(slot)));
+  const std::string title =
+      "Choose the " + Text(mocktail::ui::CursorSlotLabel(slot)) + " Cursor";
+  gtk_file_dialog_set_title(dialog, title.c_str());
+  GtkFileFilter* filter = gtk_file_filter_new();
+  gtk_file_filter_set_name(filter, "PNG images");
+  gtk_file_filter_add_suffix(filter, "png");
+  GListStore* filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+  g_list_store_append(filters, filter);
+  gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+  gtk_file_dialog_set_default_filter(dialog, filter);
+  g_object_unref(filters);
+  g_object_unref(filter);
+  gtk_file_dialog_open(dialog, GTK_WINDOW(row->window->widget), nullptr,
+                       OnCursorPicked, row);
+  g_object_unref(dialog);
+}
+
+bool OpenCursorMenu(Row* row, GtkWidget* tile, double x, double y) {
+  SettingsWindow* window = row->window;
+  const mocktail::ui::CursorSlot slot = CursorSlotOf(tile);
+  graphene_rect_t bounds;
+  if (!mocktail::ui::HasCustomCursor(window->asset_overlay_dir, slot) ||
+      !gtk_widget_compute_bounds(tile, row->widget, &bounds)) {
+    return false;
+  }
+  window->cursor_slot = slot;
+  const GdkRectangle at = {static_cast<int>(bounds.origin.x + x),
+                           static_cast<int>(bounds.origin.y + y), 1, 1};
+  gtk_popover_set_pointing_to(GTK_POPOVER(window->cursor_menu), &at);
+  gtk_popover_popup(GTK_POPOVER(window->cursor_menu));
+  return true;
+}
+
+void OnCursorTileMenu(GtkGestureClick* gesture, int, double x, double y,
+                      gpointer user_data) {
+  GtkWidget* tile =
+      gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+  if (OpenCursorMenu(static_cast<Row*>(user_data), tile, x, y)) {
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  }
+}
+
+gboolean OnCursorTileKey(GtkEventControllerKey* keys, guint key, guint,
+                         GdkModifierType state, gpointer user_data) {
+  const bool shift = (state & GDK_SHIFT_MASK) != 0;
+  if (key != GDK_KEY_Menu && !(key == GDK_KEY_F10 && shift)) return FALSE;
+  GtkWidget* tile = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(keys));
+  return OpenCursorMenu(static_cast<Row*>(user_data), tile,
+                        gtk_widget_get_width(tile) / 2.0,
+                        gtk_widget_get_height(tile) / 2.0);
+}
+
+void OnClearCursor(GSimpleAction*, GVariant*, gpointer user_data) {
+  Row* row = static_cast<Row*>(user_data);
+  SettingsWindow* window = row->window;
+  std::string failure;
+  if (!mocktail::ui::RemoveCursor(window->asset_overlay_dir,
+                                  window->cursor_slot, &failure)) {
+    ShowError(window, failure);
+    return;
+  }
+  OnCursorChanged(row);
+}
+
+void OnSoundError(GtkMediaStream* stream, GParamSpec*, gpointer user_data) {
+  const GError* error = gtk_media_stream_get_error(stream);
+  if (error == nullptr) return;
+  ShowError(static_cast<SettingsWindow*>(user_data),
+            std::string("Cannot play the sound: ") + error->message);
+}
+
+void StopSound(SettingsWindow* window) {
+  if (window->sound_player == nullptr) return;
+  gtk_media_stream_pause(window->sound_player);
+  g_clear_object(&window->sound_player);
+}
+
+void OnSoundChanged(Row* row) {
+  SettingsWindow* window = row->window;
+  StopSound(window);
+  window->document.ForgetUndo();
+  OnChangeSaved(window, false);
+  gtk_widget_set_visible(window->undo, FALSE);
+  RefreshSoundRow(row);
+}
+
+void OnSoundPicked(GObject* source, GAsyncResult* result,
+                   gpointer user_data) {
+  Row* row = static_cast<Row*>(user_data);
+  SettingsWindow* window = row->window;
+  GError* error = nullptr;
+  GFile* file =
+      gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, &error);
+  const std::filesystem::path picked = PickedPath(row, file, error);
+  const std::optional<mocktail::ui::SoundSlot> slot =
+      mocktail::ui::SoundSlotForKey(row->setting->key);
+  if (picked.empty() || !slot) return;
+  std::string failure;
+  if (!mocktail::ui::InstallSound(picked, window->asset_overlay_dir, *slot,
+                                  &failure)) {
+    ShowError(window, failure);
+    return;
+  }
+  OnSoundChanged(row);
+}
+
+void OnChooseSound(GtkButton*, gpointer user_data) {
+  Row* row = static_cast<Row*>(user_data);
+  GtkFileDialog* dialog = gtk_file_dialog_new();
+  const std::string title =
+      "Choose the " + Text(row->setting->title) + " Sound";
+  gtk_file_dialog_set_title(dialog, title.c_str());
+  GtkFileFilter* filter = gtk_file_filter_new();
+  gtk_file_filter_set_name(filter, "Sounds (.ogg, .mp3, .wav)");
+  for (const char* suffix : {"ogg", "oga", "mp3", "wav"}) {
+    gtk_file_filter_add_suffix(filter, suffix);
+  }
+  GListStore* filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+  g_list_store_append(filters, filter);
+  gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+  gtk_file_dialog_set_default_filter(dialog, filter);
+  g_object_unref(filters);
+  g_object_unref(filter);
+  gtk_file_dialog_open(dialog, GTK_WINDOW(row->window->widget), nullptr,
+                       OnSoundPicked, row);
+  g_object_unref(dialog);
+}
+
+void OnClearSound(GtkButton*, gpointer user_data) {
+  Row* row = static_cast<Row*>(user_data);
+  const std::optional<mocktail::ui::SoundSlot> slot =
+      mocktail::ui::SoundSlotForKey(row->setting->key);
+  if (!slot) return;
+  std::string failure;
+  if (!mocktail::ui::RemoveSound(row->window->asset_overlay_dir, *slot,
+                                 &failure)) {
+    ShowError(row->window, failure);
+    return;
+  }
+  OnSoundChanged(row);
+}
+
+void OnPlaySound(GtkButton*, gpointer user_data) {
+  Row* row = static_cast<Row*>(user_data);
+  SettingsWindow* window = row->window;
+  const std::optional<mocktail::ui::SoundSlot> slot =
+      mocktail::ui::SoundSlotForKey(row->setting->key);
+  StopSound(window);
+  if (!slot) return;
+  const std::filesystem::path sound =
+      mocktail::ui::CustomSound(window->asset_overlay_dir, *slot);
+  if (sound.empty()) return;
+  window->sound_player = gtk_media_file_new_for_filename(sound.c_str());
+  g_signal_connect(window->sound_player, "notify::error",
+                   G_CALLBACK(OnSoundError), window);
+  OnSoundError(window->sound_player, nullptr, window);
+  gtk_media_stream_play(window->sound_player);
+}
+
 void SetSkyBusy(Row* row, bool busy) {
   SettingsWindow* window = row->window;
   window->sky_busy = busy;
@@ -2021,6 +2345,149 @@ void StartCacheJob(SettingsWindow* window, bool clear) {
   g_object_unref(task);
 }
 
+struct NightcapJob {
+  enum Action { kShow, kCheck, kInstall };
+  Action action = kShow;
+  // updates.nightcap: "off" keeps the window from asking GitHub by itself.
+  std::string mode;
+  mocktail::runtime::NightcapUpdaterStatus status;
+  std::string install_error;
+};
+
+void RunNightcapJob(GTask* task, gpointer, gpointer task_data, GCancellable*) {
+  auto* job = static_cast<NightcapJob*>(task_data);
+  const mocktail::runtime::ProcessEnvironment environment;
+  const auto paths = mocktail::runtime::RuntimePaths::FromEnvironment(environment);
+  using mocktail::runtime::NightcapCheck;
+  NightcapCheck check = job->mode == "off" ? NightcapCheck::kOffline
+                                           : NightcapCheck::kCached;
+  if (job->action == NightcapJob::kCheck) check = NightcapCheck::kForce;
+  if (job->action == NightcapJob::kInstall) {
+    const auto installed = mocktail::runtime::RunNightcapInstall(environment, paths);
+    if (!installed) {
+      job->install_error =
+          installed.details.empty() ? installed.error : installed.details;
+    }
+    check = NightcapCheck::kOffline;
+  }
+  job->status = mocktail::runtime::ReadNightcapUpdaterStatus(environment, paths, check);
+  g_task_return_boolean(task, TRUE);
+}
+
+std::string NightcapSubtitle(const mocktail::runtime::NightcapUpdaterStatus& status) {
+  if (!status.error.empty()) return "Can't check for updates: " + status.error;
+  if (!status.installed_pending.empty()) {
+    return status.installed_pending +
+           " is installed. Restart Mapleblox to use it.";
+  }
+  if (status.newer) {
+    std::string text = status.latest + " is out.";
+    if (status.can_install) return text;
+    if (!status.command.empty()) return text + " Update it with the command below.";
+    return status.note.empty() ? text : text + " " + status.note;
+  }
+  if (!status.latest.empty()) return "You have the newest release.";
+  return "Not checked yet.";
+}
+
+void StartNightcapJob(SettingsWindow* window, NightcapJob::Action action);
+
+// The sidebar's foot: this version, or the release waiting for the user.
+void ShowVersionPill(SettingsWindow* window,
+                     const mocktail::runtime::NightcapUpdaterStatus& status) {
+  if (window->version_pill == nullptr) return;
+  const bool waiting = status.error.empty() && status.newer &&
+                       status.installed_pending.empty();
+  // Beside the name there is room for a word or a version, no more.
+  std::string text = mocktail::runtime::CurrentSessionBuildInformation().version;
+  std::string tooltip = "About Mapleblox and its updates";
+  if (!status.installed_pending.empty()) {
+    text = "Restart";
+    tooltip = "Mapleblox " + status.installed_pending +
+              " is installed. Restart Mapleblox to use it.";
+  } else if (waiting) {
+    text = "Update";
+    tooltip = "Mapleblox " + status.latest + " is out";
+  }
+  gtk_label_set_text(window->version_pill_label, text.c_str());
+  gtk_widget_set_tooltip_text(window->version_pill, tooltip.c_str());
+  if (waiting || !status.installed_pending.empty()) {
+    gtk_widget_add_css_class(window->version_pill, "update");
+  } else {
+    gtk_widget_remove_css_class(window->version_pill, "update");
+  }
+}
+
+void OnNightcapJobDone(GObject*, GAsyncResult* result, gpointer user_data) {
+  auto* window = static_cast<SettingsWindow*>(user_data);
+  GTask* task = G_TASK(result);
+  const auto* job = static_cast<const NightcapJob*>(g_task_get_task_data(task));
+  (void)g_task_propagate_boolean(task, nullptr);
+  if (job->action == NightcapJob::kInstall) {
+    g_application_release(g_application_get_default());
+  }
+  if (window->closed) return;
+  const auto& status = job->status;
+  window->nightcap_can_install =
+      status.error.empty() && status.newer && status.can_install &&
+      status.installed_pending.empty();
+  gtk_button_set_label(GTK_BUTTON(window->nightcap_button),
+                       window->nightcap_can_install ? "Update" : "Check");
+  if (window->nightcap_can_install) {
+    gtk_widget_add_css_class(window->nightcap_button, "suggested-action");
+  } else {
+    gtk_widget_remove_css_class(window->nightcap_button, "suggested-action");
+  }
+  gtk_widget_set_sensitive(window->nightcap_button, TRUE);
+  adw_action_row_set_subtitle(ADW_ACTION_ROW(window->nightcap->widget),
+                              NightcapSubtitle(status).c_str());
+  if (status.error.empty()) window->nightcap_latest = status.latest;
+  ShowVersionPill(window, status);
+  const bool show_command = status.error.empty() && status.newer &&
+                            !status.can_install && !status.command.empty();
+  adw_action_row_set_subtitle(ADW_ACTION_ROW(window->nightcap_command),
+                              status.command.c_str());
+  gtk_widget_set_visible(window->nightcap_command, show_command);
+  if (!job->install_error.empty()) {
+    ShowError(window, "Mapleblox could not update itself: " + job->install_error);
+  } else if (job->action == NightcapJob::kInstall) {
+    AdwToast* toast = adw_toast_new("Mapleblox is updated. Restart Mapleblox to use it.");
+    adw_toast_set_use_markup(toast, FALSE);
+    adw_toast_overlay_add_toast(window->toasts, toast);
+  }
+}
+
+void StartNightcapJob(SettingsWindow* window, NightcapJob::Action action) {
+  gtk_widget_set_sensitive(window->nightcap_button, FALSE);
+  if (action == NightcapJob::kInstall) {
+    g_application_hold(g_application_get_default());
+  }
+  auto* job = new NightcapJob;
+  job->action = action;
+  job->mode = window->document.Value("updates.nightcap");
+  GTask* task = g_task_new(nullptr, nullptr, OnNightcapJobDone, window);
+  g_task_set_task_data(task, job, [](gpointer data) {
+    delete static_cast<NightcapJob*>(data);
+  });
+  g_task_run_in_thread(task, RunNightcapJob);
+  g_object_unref(task);
+}
+
+void OnCopyNightcapCommand(AdwActionRow* row, gpointer user_data) {
+  auto* window = static_cast<SettingsWindow*>(user_data);
+  gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(row)),
+                         adw_action_row_get_subtitle(row));
+  AdwToast* toast = adw_toast_new("Copied the update command");
+  adw_toast_set_timeout(toast, 2);
+  adw_toast_overlay_add_toast(window->toasts, toast);
+}
+
+void OnNightcapButtonClicked(GtkButton*, gpointer user_data) {
+  auto* window = static_cast<SettingsWindow*>(user_data);
+  StartNightcapJob(window, window->nightcap_can_install ? NightcapJob::kInstall
+                                                        : NightcapJob::kCheck);
+}
+
 void OnClearCacheResponse(AdwAlertDialog*, const char* response,
                           gpointer user_data) {
   if (g_strcmp0(response, "clear") == 0) {
@@ -2225,6 +2692,113 @@ void AddRow(SettingsWindow* window, GtkWidget* container,
                              "visible", G_BINDING_SYNC_CREATE);
       break;
     }
+    case SettingKind::kCursor: {
+      row.widget = adw_action_row_new();
+      GtkWidget* tiles = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+      gtk_widget_set_valign(tiles, GTK_ALIGN_CENTER);
+      for (std::size_t index = 0; index < mocktail::ui::kCursorSlots.size();
+           ++index) {
+        const mocktail::ui::CursorSlot slot = mocktail::ui::kCursorSlots[index];
+        const std::string label = Text(mocktail::ui::CursorSlotLabel(slot));
+        GtkWidget* image = gtk_image_new();
+        gtk_image_set_pixel_size(GTK_IMAGE(image), kCursorTileSize);
+        gtk_widget_add_css_class(image, "cursor-well");
+        gtk_widget_set_halign(image, GTK_ALIGN_CENTER);
+        window->cursor_images[index] = image;
+        GtkWidget* caption = gtk_label_new(label.c_str());
+        gtk_widget_add_css_class(caption, "caption");
+        GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_box_append(GTK_BOX(box), image);
+        gtk_box_append(GTK_BOX(box), caption);
+        GtkWidget* tile = gtk_button_new();
+        gtk_button_set_child(GTK_BUTTON(tile), box);
+        gtk_widget_add_css_class(tile, "flat");
+        gtk_widget_add_css_class(tile, "cursor-tile");
+        gtk_widget_set_tooltip_text(
+            tile, ("Choose a PNG for the " + label + " cursor").c_str());
+        g_object_set_data(G_OBJECT(tile), "slot",
+                          GINT_TO_POINTER(static_cast<int>(slot)));
+        g_signal_connect(tile, "clicked", G_CALLBACK(OnChooseCursor), &row);
+        GtkGesture* click = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click),
+                                      GDK_BUTTON_SECONDARY);
+        g_signal_connect(click, "pressed", G_CALLBACK(OnCursorTileMenu), &row);
+        gtk_widget_add_controller(tile, GTK_EVENT_CONTROLLER(click));
+        GtkEventController* keys = gtk_event_controller_key_new();
+        g_signal_connect(keys, "key-pressed", G_CALLBACK(OnCursorTileKey),
+                         &row);
+        gtk_widget_add_controller(tile, keys);
+        gtk_box_append(GTK_BOX(tiles), tile);
+      }
+      adw_action_row_add_suffix(ADW_ACTION_ROW(row.widget), tiles);
+      GMenu* menu = g_menu_new();
+      g_menu_append(menu, "Use Roblox's", "cursor.clear");
+      window->cursor_menu = gtk_popover_menu_new_from_model(G_MENU_MODEL(menu));
+      g_object_unref(menu);
+      gtk_popover_set_has_arrow(GTK_POPOVER(window->cursor_menu), FALSE);
+      gtk_widget_set_halign(window->cursor_menu, GTK_ALIGN_START);
+      gtk_widget_set_parent(window->cursor_menu, row.widget);
+      g_signal_connect(row.widget, "destroy",
+                       G_CALLBACK(+[](GtkWidget*, gpointer popover) {
+                         gtk_widget_unparent(GTK_WIDGET(popover));
+                       }),
+                       window->cursor_menu);
+      const GActionEntry entries[] = {
+          {"clear", OnClearCursor, nullptr, nullptr, nullptr, {}},
+      };
+      GSimpleActionGroup* actions = g_simple_action_group_new();
+      g_action_map_add_action_entries(G_ACTION_MAP(actions), entries,
+                                      G_N_ELEMENTS(entries), &row);
+      gtk_widget_insert_action_group(row.widget, "cursor",
+                                     G_ACTION_GROUP(actions));
+      g_object_unref(actions);
+      break;
+    }
+    case SettingKind::kSound: {
+      row.widget = adw_action_row_new();
+      row.sound_play =
+          gtk_button_new_from_icon_name("media-playback-start-symbolic");
+      gtk_widget_set_valign(row.sound_play, GTK_ALIGN_CENTER);
+      gtk_widget_add_css_class(row.sound_play, "flat");
+      gtk_widget_set_tooltip_text(row.sound_play, "Play your sound");
+      SetAccessibleLabel(row.sound_play,
+                         "Play your " + Text(setting.title) + " sound");
+      g_signal_connect(row.sound_play, "clicked", G_CALLBACK(OnPlaySound),
+                       &row);
+      row.sound_clear = gtk_button_new_with_label("Use Roblox's");
+      gtk_widget_set_valign(row.sound_clear, GTK_ALIGN_CENTER);
+      gtk_widget_add_css_class(row.sound_clear, "flat");
+      g_signal_connect(row.sound_clear, "clicked", G_CALLBACK(OnClearSound),
+                       &row);
+      GtkWidget* choose = gtk_button_new_with_label("Choose…");
+      gtk_widget_set_valign(choose, GTK_ALIGN_CENTER);
+      g_signal_connect(choose, "clicked", G_CALLBACK(OnChooseSound), &row);
+      adw_action_row_add_suffix(ADW_ACTION_ROW(row.widget), row.sound_play);
+      adw_action_row_add_suffix(ADW_ACTION_ROW(row.widget), row.sound_clear);
+      adw_action_row_add_suffix(ADW_ACTION_ROW(row.widget), choose);
+      break;
+    }
+    case SettingKind::kNightcapRelease:
+      row.widget = adw_action_row_new();
+      window->nightcap = &row;
+      window->nightcap_button = gtk_button_new_with_label("Check");
+      gtk_widget_set_valign(window->nightcap_button, GTK_ALIGN_CENTER);
+      adw_action_row_add_suffix(ADW_ACTION_ROW(row.widget),
+                                window->nightcap_button);
+      g_signal_connect(window->nightcap_button, "clicked",
+                       G_CALLBACK(OnNightcapButtonClicked), window);
+      row.custom = adw_action_row_new();
+      SetRowText(row.custom, "Update command", {});
+      adw_action_row_set_subtitle_selectable(ADW_ACTION_ROW(row.custom), TRUE);
+      gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row.custom), TRUE);
+      gtk_widget_set_tooltip_text(row.custom, "Click to copy");
+      adw_action_row_add_suffix(ADW_ACTION_ROW(row.custom),
+                                gtk_image_new_from_icon_name("edit-copy-symbolic"));
+      g_signal_connect(row.custom, "activated",
+                       G_CALLBACK(OnCopyNightcapCommand), window);
+      gtk_widget_set_visible(row.custom, FALSE);
+      window->nightcap_command = row.custom;
+      break;
     case SettingKind::kCache:
       row.widget = adw_action_row_new();
       window->cache = &row;
@@ -2239,8 +2813,11 @@ void AddRow(SettingsWindow* window, GtkWidget* container,
   if (row.reset == nullptr && setting.kind != SettingKind::kEditor &&
       setting.kind != SettingKind::kFolder &&
       setting.kind != SettingKind::kCache &&
+      setting.kind != SettingKind::kNightcapRelease &&
       setting.kind != SettingKind::kSky &&
-      setting.kind != SettingKind::kFont) {
+      setting.kind != SettingKind::kFont &&
+      setting.kind != SettingKind::kCursor &&
+      setting.kind != SettingKind::kSound) {
     row.reset = NewResetButton(&row);
     adw_action_row_add_suffix(ADW_ACTION_ROW(row.widget), row.reset);
     // Before the row's own control, so the control stays at the edge.
@@ -2251,6 +2828,9 @@ void AddRow(SettingsWindow* window, GtkWidget* container,
   }
   SetRowText(row.widget, setting.title, setting.subtitle);
   if (setting.kind == SettingKind::kCache) StartCacheJob(window, false);
+  if (setting.kind == SettingKind::kNightcapRelease) {
+    StartNightcapJob(window, NightcapJob::kShow);
+  }
   AddToContainer(container, row.widget);
   if (row.custom != nullptr) {
     AddToContainer(container, row.custom);
@@ -2317,20 +2897,27 @@ std::string DecorationLayoutWithoutIcon() {
 
 // The Nightcap artwork beside the name. The artwork is built in, so it shows
 // whether or not the icon theme has Nightcap's icon installed.
-GtkWidget* BuildSidebarTitle() {
-  // The artwork has clear space around it, so the gap to the name is small.
-  GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+GtkWidget* NewLogo(int size, const char* css_class) {
+  GtkWidget* image = nullptr;
   GBytes* bytes = g_bytes_new_static(
       mocktail::platform::internal::kMocktailWindowIconPng,
       mocktail::platform::internal::kMocktailWindowIconPngSize);
   if (GdkTexture* texture = gdk_texture_new_from_bytes(bytes, nullptr)) {
-    GtkWidget* image = gtk_image_new_from_paintable(GDK_PAINTABLE(texture));
-    gtk_image_set_pixel_size(GTK_IMAGE(image), 28);
-    gtk_widget_add_css_class(image, "sidebar-logo");
-    gtk_box_append(GTK_BOX(box), image);
+    image = gtk_image_new_from_paintable(GDK_PAINTABLE(texture));
+    gtk_image_set_pixel_size(GTK_IMAGE(image), size);
+    gtk_widget_add_css_class(image, css_class);
     g_object_unref(texture);
   }
   g_bytes_unref(bytes);
+  return image;
+}
+
+GtkWidget* BuildSidebarTitle() {
+  // The artwork has clear space around it, so the gap to the name is small.
+  GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+  if (GtkWidget* image = NewLogo(28, "sidebar-logo")) {
+    gtk_box_append(GTK_BOX(box), image);
+  }
   GtkWidget* label = gtk_label_new("Mapleblox");
   gtk_widget_add_css_class(label, "title");
   gtk_widget_add_css_class(label, "sidebar-title");
@@ -2338,8 +2925,40 @@ GtkWidget* BuildSidebarTitle() {
   return box;
 }
 
+void OnVersionPillClicked(GtkButton*, gpointer user_data) {
+  auto* window = static_cast<SettingsWindow*>(user_data);
+  const int last = static_cast<int>(mocktail::ui::SettingsPages().size()) - 1;
+  gtk_list_box_select_row(window->sidebar,
+                          gtk_list_box_get_row_at_index(window->sidebar, last));
+  adw_navigation_split_view_set_show_content(window->split, TRUE);
+}
+
+GtkWidget* BuildVersionPill(SettingsWindow* window) {
+  GtkWidget* dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_add_css_class(dot, "dot");
+  gtk_widget_set_valign(dot, GTK_ALIGN_CENTER);
+  GtkWidget* label = gtk_label_new(
+      mocktail::runtime::CurrentSessionBuildInformation().version.c_str());
+  gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+  window->version_pill_label = GTK_LABEL(label);
+  GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_box_append(GTK_BOX(box), dot);
+  gtk_box_append(GTK_BOX(box), label);
+  GtkWidget* pill = gtk_button_new();
+  gtk_button_set_child(GTK_BUTTON(pill), box);
+  gtk_widget_add_css_class(pill, "flat");
+  gtk_widget_add_css_class(pill, "version-pill");
+  gtk_widget_set_tooltip_text(pill, "About Mapleblox and its updates");
+  SetAccessibleLabel(pill, "About Mapleblox");
+  g_signal_connect(pill, "clicked", G_CALLBACK(OnVersionPillClicked), window);
+  gtk_widget_set_focus_on_click(pill, FALSE);
+  window->version_pill = pill;
+  return pill;
+}
+
 GtkWidget* BuildSidebar(SettingsWindow* window) {
   GtkWidget* list = gtk_list_box_new();
+  window->sidebar = GTK_LIST_BOX(list);
   gtk_widget_add_css_class(list, "navigation-sidebar");
   gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_BROWSE);
   gtk_list_box_set_header_func(GTK_LIST_BOX(list), SetSidebarHeader, nullptr,
@@ -2374,6 +2993,10 @@ GtkWidget* BuildSidebar(SettingsWindow* window) {
     adw_header_bar_set_decoration_layout(ADW_HEADER_BAR(header), layout.c_str());
   }
   GtkWidget* title = BuildSidebarTitle();
+  GtkWidget* pill = BuildVersionPill(window);
+  gtk_widget_set_valign(pill, GTK_ALIGN_CENTER);
+  gtk_widget_set_margin_start(pill, 6);
+  gtk_box_append(GTK_BOX(title), pill);
   gtk_widget_set_margin_start(title, 4);
   adw_header_bar_pack_start(ADW_HEADER_BAR(header), title);
   GtkWidget* toolbar = adw_toolbar_view_new();
@@ -2458,9 +3081,81 @@ void OnCopyLog(GtkButton* button, gpointer user_data) {
   adw_toast_overlay_add_toast(window->toasts, toast);
 }
 
+GtkWidget* BuildAboutHero(const SettingsWindow& window) {
+  GtkWidget* hero = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_halign(hero, GTK_ALIGN_CENTER);
+  gtk_widget_set_margin_top(hero, 12);
+  if (GtkWidget* logo = NewLogo(112, "about-logo")) {
+    gtk_box_append(GTK_BOX(hero), logo);
+  }
+  GtkWidget* name = gtk_label_new("Mapleblox");
+  gtk_widget_add_css_class(name, "about-name");
+  gtk_box_append(GTK_BOX(hero), name);
+  GtkWidget* version = gtk_label_new(BuildVersionText().c_str());
+  gtk_label_set_selectable(GTK_LABEL(version), TRUE);
+  gtk_widget_add_css_class(version, "about-version");
+  gtk_box_append(GTK_BOX(hero), version);
+  if (!window.roblox_version.empty()) {
+    GtkWidget* roblox =
+        gtk_label_new(("Roblox " + window.roblox_version).c_str());
+    gtk_widget_add_css_class(roblox, "about-roblox");
+    gtk_widget_set_halign(roblox, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_top(roblox, 4);
+    gtk_box_append(GTK_BOX(hero), roblox);
+  }
+  return hero;
+}
+
+constexpr char kRepositoryUrl[] = "https://github.com/MapleProjects/Mapleblox";
+
+void OnLinkActivated(AdwActionRow* row, gpointer user_data) {
+  auto* window = static_cast<SettingsWindow*>(user_data);
+  const char* link =
+      static_cast<const char*>(g_object_get_data(G_OBJECT(row), "link"));
+  std::string url = kRepositoryUrl;
+  if (g_strcmp0(link, "notes") == 0) {
+    url += window->nightcap_latest.empty()
+               ? "/releases"
+               : "/releases/tag/v" + window->nightcap_latest;
+  } else if (g_strcmp0(link, "issues") == 0) {
+    url += "/issues";
+  }
+  GtkUriLauncher* launcher = gtk_uri_launcher_new(url.c_str());
+  gtk_uri_launcher_launch(launcher, GTK_WINDOW(window->widget), nullptr,
+                          nullptr, nullptr);
+  g_object_unref(launcher);
+}
+
+GtkWidget* BuildLinksGroup(SettingsWindow* window) {
+  GtkWidget* group = adw_preferences_group_new();
+  adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "Links");
+  const struct {
+    const char* link;
+    const char* title;
+    const char* subtitle;
+  } links[] = {
+      {"notes", "What's new", "The newest release's notes on GitHub"},
+      {"source", "Source code", "github.com/MapleProjects/Mapleblox"},
+      {"issues", "Report a bug", "Attach the log copied below"},
+  };
+  for (const auto& link : links) {
+    GtkWidget* row = adw_action_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), link.title);
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(row), link.subtitle);
+    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), TRUE);
+    adw_action_row_add_suffix(
+        ADW_ACTION_ROW(row),
+        gtk_image_new_from_icon_name("adw-external-link-symbolic"));
+    g_object_set_data(G_OBJECT(row), "link", const_cast<char*>(link.link));
+    g_signal_connect(row, "activated", G_CALLBACK(OnLinkActivated), window);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+  }
+  return group;
+}
+
 GtkWidget* BuildAboutGroup(SettingsWindow* window) {
   GtkWidget* group = adw_preferences_group_new();
-  adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "About");
+  adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "Support");
   GtkWidget* row = adw_action_row_new();
   adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), "Version");
   adw_action_row_set_subtitle(ADW_ACTION_ROW(row), BuildVersionText().c_str());
@@ -2491,6 +3186,16 @@ GtkWidget* BuildPages(SettingsWindow* window) {
   GtkWidget* stack = gtk_stack_new();
   window->stack = GTK_STACK(stack);
   for (const SettingsPage& page : mocktail::ui::SettingsPages()) {
+    if (page.name == "plugins") {
+      mocktail::ui::PluginsPageHost host;
+      host.plugins_dir = window->plugins_dir;
+      host.storage_dir = window->plugins_storage_dir;
+      host.toast = [window](const std::string& text) { Toast(window, text); };
+      host.show_error = [window](const std::string& text) { ShowError(window, text); };
+      gtk_stack_add_named(GTK_STACK(stack), mocktail::ui::BuildPluginsPage(std::move(host)),
+                          "plugins");
+      continue;
+    }
     // A clamp of our own instead of AdwPreferencesPage, whose fixed 600 px
     // clamp leaves wide empty gutters.
     GtkWidget* groups = gtk_box_new(GTK_ORIENTATION_VERTICAL, 24);
@@ -2506,6 +3211,9 @@ GtkWidget* BuildPages(SettingsWindow* window) {
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(page_widget),
                                    GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(page_widget), clamp);
+    if (page.name == "about") {
+      gtk_box_append(GTK_BOX(groups), BuildAboutHero(*window));
+    }
     for (const SettingsGroup& group : page.groups) {
       GtkWidget* group_widget = adw_preferences_group_new();
       adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group_widget),
@@ -2560,7 +3268,8 @@ GtkWidget* BuildPages(SettingsWindow* window) {
       }
       gtk_box_append(GTK_BOX(groups), group_widget);
     }
-    if (page.name == "advanced") {
+    if (page.name == "about") {
+      gtk_box_append(GTK_BOX(groups), BuildLinksGroup(window));
       gtk_box_append(GTK_BOX(groups), BuildAboutGroup(window));
     }
     gtk_stack_add_named(GTK_STACK(stack), page_widget,
@@ -2685,6 +3394,8 @@ void OnActivate(GtkApplication* application, gpointer user_data) {
     return;
   }
 
+  adw_style_manager_set_color_scheme(adw_style_manager_get_default(),
+                                     ADW_COLOR_SCHEME_FORCE_DARK);
   GtkCssProvider* style = gtk_css_provider_new();
   gtk_css_provider_load_from_string(style, kWindowStyle);
   gtk_style_context_add_provider_for_display(
@@ -2695,8 +3406,8 @@ void OnActivate(GtkApplication* application, gpointer user_data) {
   GtkWidget* window_widget = adw_application_window_new(application);
   window->widget = window_widget;
   gtk_window_set_title(GTK_WINDOW(window_widget), "Mapleblox Settings");
-  // Fits a 1366x768 screen with a panel.
-  gtk_window_set_default_size(GTK_WINDOW(window_widget), 1040, 760);
+  // Taller than a 1366x768 screen; window managers shrink it to fit there.
+  gtk_window_set_default_size(GTK_WINDOW(window_widget), 1040, 800);
   gtk_widget_set_size_request(window_widget, 360, 420);
   gtk_window_set_icon_name(GTK_WINDOW(window_widget), kApplicationId);
   g_signal_connect(window_widget, "close-request",
@@ -2746,8 +3457,11 @@ int main(int argc, char* argv[]) {
   window.textures_dir = paths.texture_override_dir();
   window.sky_library = paths.sky_library_dir();
   window.font_dir = paths.custom_font_dir();
+  window.plugins_dir = paths.config_root() / "plugins";
+  window.plugins_storage_dir = paths.data_root() / "plugins" / "storage";
   window.logs_root = paths.logs_root();
   window.roblox_data_lock = mocktail::runtime::RobloxDataLockPath(paths);
+  window.roblox_version = mocktail::runtime::ActiveVersionName(paths);
   window.restart_program =
       absolute_path(mocktail::runtime::kRestartProgramVariable);
 

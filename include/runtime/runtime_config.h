@@ -49,7 +49,11 @@ struct InputCapabilityConfig {
   // Have the desktop draw the cursor pictures Roblox would draw into the
   // game, a game's own included. The mouse-lock cursor stays Roblox's.
   bool hardware_cursor = false;
+  int controller_deadzone = 5;
 };
+
+inline constexpr int kMaximumControllerDeadzone = 50;
+std::optional<int> ParseControllerDeadzone(std::string_view value);
 
 enum class OverlayPosition {
   kTopCenter,
@@ -104,6 +108,10 @@ struct DiscordRpcImagesConfig {
   std::string small_text = "Roblox";
 };
 
+// Roblox's own Discord application. It has none of Nightcap's asset keys.
+inline constexpr std::string_view kRobloxDiscordApplicationId =
+    "363445589247131668";
+
 struct DiscordRpcConfig {
   bool enabled = true;
   bool show_place_name = true;
@@ -138,6 +146,10 @@ class RuntimeConfig {
   GraphicsBackend graphics_backend() const { return graphics_backend_; }
   const std::string& graphics_backend_name() const {
     return graphics_backend_name_;
+  }
+  void UseGraphicsBackend(std::string name) {
+    graphics_backend_ = ParseGraphicsBackend(name);
+    graphics_backend_name_ = std::move(name);
   }
   const WindowConfig& window() const { return window_; }
   const std::string& theme_mode() const { return theme_mode_; }

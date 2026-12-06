@@ -49,16 +49,15 @@ float SignedAxis(int16_t value) {
   return static_cast<float>(value) / (value < 0 ? 32768.0F : 32767.0F);
 }
 
-std::array<float, 2> Stick(int16_t raw_x, int16_t raw_y) {
-  constexpr float kDeadzone = 0.20F;
+std::array<float, 2> Stick(int16_t raw_x, int16_t raw_y, float deadzone) {
   const float x = SignedAxis(raw_x);
   const float y = -SignedAxis(raw_y);
   const float length = std::sqrt(x * x + y * y);
-  if (length <= kDeadzone) {
+  if (length <= deadzone) {
     return {};
   }
   const float scale =
-      (std::min(length, 1.0F) - kDeadzone) / ((1.0F - kDeadzone) * length);
+      (std::min(length, 1.0F) - deadzone) / ((1.0F - deadzone) * length);
   return {x * scale, y * scale};
 }
 
@@ -68,10 +67,30 @@ float Trigger(int16_t raw) {
   return value <= kDeadzone ? 0.0F : (value - kDeadzone) / (1.0F - kDeadzone);
 }
 
+uint8_t SwapNintendoFaceButton(uint8_t button) {
+  switch (button) {
+    case SDL_GAMEPAD_BUTTON_SOUTH:
+      return SDL_GAMEPAD_BUTTON_EAST;
+    case SDL_GAMEPAD_BUTTON_EAST:
+      return SDL_GAMEPAD_BUTTON_SOUTH;
+    case SDL_GAMEPAD_BUTTON_WEST:
+      return SDL_GAMEPAD_BUTTON_NORTH;
+    case SDL_GAMEPAD_BUTTON_NORTH:
+      return SDL_GAMEPAD_BUTTON_WEST;
+    default:
+      return button;
+  }
+}
+
 }  // namespace
 
-int32_t MapSdlGamepadButtonToAndroid(uint8_t button) {
-  switch (button) {
+int32_t MapSdlGamepadButtonToAndroid(uint8_t button,
+                                     platform::GamepadFamily family) {
+  const uint8_t mapped_button =
+      family == platform::GamepadFamily::kNintendoSwitch
+          ? SwapNintendoFaceButton(button)
+          : button;
+  switch (mapped_button) {
     case SDL_GAMEPAD_BUTTON_SOUTH:
       return 96;
     case SDL_GAMEPAD_BUTTON_EAST:
@@ -114,6 +133,7 @@ int32_t RobloxGamepadType(platform::GamepadFamily family) {
       return 2;
     case platform::GamepadFamily::kXbox:
       return 3;
+    case platform::GamepadFamily::kNintendoSwitch:
     default:
       return 0;
   }
@@ -186,7 +206,8 @@ Status RobloxInputRouter::ConfigureGamepadLocked(const ActiveGamepad& gamepad,
   for (const uint8_t button : kButtons) {
     KeepFirstError(
         sink.supported_key(sink.context, gamepad.device_id,
-                           MapSdlGamepadButtonToAndroid(button),
+                           MapSdlGamepadButtonToAndroid(
+                               button, gamepad.descriptor.family),
                            available && Has(gamepad.descriptor.buttons, button),
                            type),
         &first_error);
@@ -244,7 +265,8 @@ RobloxInputDispatchResult RobloxInputRouter::HandleGamepadButtonLocked(
   if (!snapshot_.focused) {
     return {RobloxInputDispatchState::kIgnoredUnfocused, kind, Status::Ok()};
   }
-  const int32_t key = MapSdlGamepadButtonToAndroid(event.button);
+  const int32_t key =
+      MapSdlGamepadButtonToAndroid(event.button, found->descriptor.family);
   if (key < 0 || !Has(found->descriptor.buttons, event.button)) {
     return Ignored(kind, "gamepad button is not supported");
   }
@@ -264,6 +286,11 @@ RobloxInputDispatchResult RobloxInputRouter::HandleGamepadButtonLocked(
   return NativeResultLocked(std::move(status), kind);
 }
 
+void RobloxInputRouter::SetGamepadStickDeadzone(float fraction) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  stick_deadzone_ = std::clamp(fraction, 0.0F, 0.9F);
+}
+
 Status RobloxInputRouter::DispatchGamepadAxesLocked(ActiveGamepad& gamepad,
                                                     uint8_t axis,
                                                     bool* dispatched) {
@@ -271,7 +298,8 @@ Status RobloxInputRouter::DispatchGamepadAxesLocked(ActiveGamepad& gamepad,
   const uint8_t first = axis < 4 ? static_cast<uint8_t>(axis & ~1U) : axis;
   const uint8_t count = axis < 4 ? 2 : 1;
   const auto stick =
-      axis < 4 ? Stick(gamepad.raw_axes[first], gamepad.raw_axes[first + 1])
+      axis < 4 ? Stick(gamepad.raw_axes[first], gamepad.raw_axes[first + 1],
+                       stick_deadzone_)
                : std::array<float, 2>{Trigger(gamepad.raw_axes[axis]), 0};
   if (gamepad.sent_axes[first] == stick[0] &&
       (count == 1 || gamepad.sent_axes[first + 1] == stick[1])) {
@@ -330,7 +358,9 @@ Status RobloxInputRouter::ReleaseGamepadInputsLocked(ActiveGamepad& gamepad) {
       if (Has(gamepad.pressed_buttons, button)) {
         Status status =
             sink_.gamepad.button(sink_.gamepad.context, gamepad.device_id,
-                                 MapSdlGamepadButtonToAndroid(button), false);
+                                 MapSdlGamepadButtonToAndroid(
+                                     button, gamepad.descriptor.family),
+                                 false);
         if (status.ok()) {
           ++snapshot_.gamepad_events;
         }

@@ -212,14 +212,17 @@ TEST(RuntimeConfigBootstrapTest,
            "starts with\n  "
            "# APKPure. Supported values: auto, apk-pure.\n  "
            "source: apk-pure",
-           "# Reserved for desktop update integrations. `mocktail_updater` "
-           "itself never\n  # launches another process after changing the "
-           "active payload.\n  launch_after_update: false",
+           "# String (default: auto): Nightcap's own updates. auto checks "
+           "GitHub at\n  # most every 6 hours and an AppImage installs a new "
+           "release by itself;\n  # notify only checks; off never asks "
+           "GitHub. A Roblox build that needs\n  # a newer Nightcap still "
+           "shows the update dialog.\n  nightcap: auto",
        }) {
     EXPECT_NE(defaults.find(documented_setting), std::string::npos)
         << documented_setting;
   }
   EXPECT_EQ(defaults.find("testing_latest_only"), std::string::npos);
+  EXPECT_EQ(defaults.find("launch_after_update"), std::string::npos);
 }
 
 TEST(RuntimeConfigBootstrapTest, PreservesExistingRegularFile) {
@@ -344,6 +347,40 @@ input:
 )yaml"));
   ASSERT_TRUE(enabled) << enabled.error;
   EXPECT_TRUE(enabled.config.input_capabilities().raw_mouse);
+}
+
+TEST(RuntimeConfigFileTest, ControllerDeadzoneDefaultsToFiveAndLoadsFromYaml) {
+  TemporaryDirectory defaulted_directory;
+  const RuntimeConfigLoadResult defaulted = LoadRuntimeConfig(
+      MapEnvironment(), defaulted_directory.Write(R"yaml(
+version: 1
+input:
+  raw_mouse: true
+)yaml"));
+  ASSERT_TRUE(defaulted) << defaulted.error;
+  EXPECT_EQ(defaulted.config.input_capabilities().controller_deadzone, 5);
+
+  for (const int percent : {0, 20, 50}) {
+    TemporaryDirectory directory;
+    const RuntimeConfigLoadResult loaded = LoadRuntimeConfig(
+        MapEnvironment(),
+        directory.Write("version: 1\ninput:\n  controller_deadzone: " +
+                        std::to_string(percent) + "\n"));
+    ASSERT_TRUE(loaded) << loaded.error;
+    EXPECT_EQ(loaded.config.input_capabilities().controller_deadzone, percent);
+  }
+
+  for (const char* bad : {"51", "-1", "2.5", "off"}) {
+    TemporaryDirectory directory;
+    const RuntimeConfigLoadResult invalid = LoadRuntimeConfig(
+        MapEnvironment(),
+        directory.Write(
+            std::string("version: 1\ninput:\n  controller_deadzone: ") + bad +
+            "\n"));
+    EXPECT_NE(Why(invalid).find("input.controller_deadzone"),
+              std::string::npos)
+        << bad;
+  }
 }
 
 TEST(RuntimeConfigFileTest, SystemCursorDefaultsOffAndLoadsFromYaml) {

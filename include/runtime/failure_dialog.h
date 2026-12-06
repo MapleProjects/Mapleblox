@@ -15,12 +15,20 @@ bool FailureDialogsEnabled(const Environment& environment);
 
 bool ShowFailureDialog(const Environment& environment,
                        std::string_view message);
+// The heading defaults to "Signed out". A `command` is shown under the
+// message with a button that copies it. The button says Close instead of
+// Continue when there is a command or Nightcap `quits` after the dialog.
 bool ShowWarningDialog(const Environment& environment,
-                       std::string_view message);
+                       std::string_view message,
+                       std::string_view heading = {},
+                       std::string_view command = {}, bool quits = false);
 std::optional<bool> AskYesNo(const Environment& environment,
                              std::string_view heading, std::string_view body,
                              std::string_view decline,
                              std::string_view accept);
+
+void PrepareSignalSafeFailureMessage(std::string_view message);
+void SendPreparedFailureMessage();
 
 // The helper starts before guest threads, so it can report errors and fatal
 // exits even when the main process can no longer show a dialog.
@@ -41,6 +49,7 @@ class FailureDialogMonitor final {
   void SetMessage(std::string_view message);
   // Adds a button to the failure dialog that opens this folder.
   void SetLogFolder(const std::filesystem::path& folder);
+  void SetSessionLog(const std::filesystem::path& log);
   void MarkSuccessful();
 
  private:

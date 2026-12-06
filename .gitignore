@@ -83,6 +83,7 @@ Makefile.cmake
 *.log
 *.core
 core
+!src/plugins/core/
 core.*
 vgcore.*
 
@@ -142,6 +143,7 @@ desktop.ini
 .env.*
 !.env.example
 *.pem
+/.release-keys/
 cookies*.txt
 *credentials*
 *secret*

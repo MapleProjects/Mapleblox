@@ -45,11 +45,10 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+(\.[0-9]+)*$ ]]
           version="${TAG#v}"
           archive="nightcap-${version}-1-x86_64.pkg.tar.zst"
-          # nightcap-bin installs the pacman package from the release page, so
-          # its checksum is the one published beside that asset.
+          # nightcap-bin installs this exact release asset.
           checksum="$(curl -fsSL \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${archive}.sha256" |
-            awk '{print $1}')"
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/SHA256SUMS" |
+            awk -v f="$archive" '$2 == f || $2 == "*" f {print $1}')"
           [[ "$checksum" =~ ^[0-9a-f]{64}$ ]]
 
           sed -i "s/^pkgver=.*/pkgver=${version}/" \
@@ -57,6 +56,17 @@ jobs:
           sed -i "s/^sha256sums=('SKIP')$/sha256sums=('${checksum}')/" \
             packaging/aur/nightcap-bin/PKGBUILD
           grep -Fqx "sha256sums=('${checksum}')" packaging/aur/nightcap-bin/PKGBUILD
+
+          curl -fsSL -o "/tmp/${archive}" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${archive}"
+          echo "${checksum}  /tmp/${archive}" | sha256sum -c -
+          mapfile -t sonames < <(tar --zstd -xOf "/tmp/${archive}" .PKGINFO |
+            sed -n 's/^depend = \(lib[^ ]*\.so=[0-9.]*-64\)$/\1/p')
+          (( ${#sonames[@]} > 0 ))
+          for soname in "${sonames[@]}"; do
+            sed -i "/^depends=(/a\\  '${soname}'" packaging/aur/nightcap-bin/PKGBUILD
+            grep -Fqx "  '${soname}'" packaging/aur/nightcap-bin/PKGBUILD
+          done
 
           docker run --rm \
             --volume "$GITHUB_WORKSPACE/packaging/aur:/aur" \

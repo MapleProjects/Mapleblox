@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <limits>
@@ -30,6 +31,7 @@ struct SdlAudioSubsystemState {
   std::uint32_t configured_playback_device_id = 0;
   std::string configured_playback_device_name = "default";
   bool initialized = false;
+  bool muted = false;
 };
 
 SdlAudioSubsystemState& AudioSubsystemState() {
@@ -218,10 +220,17 @@ class SdlAudioSink final : public AudioSink {
       return Status::Error(StatusCode::kInvalidArgument,
                            "audio gain must be finite and non-negative");
     }
+    const float gain =
+        muted_.load(std::memory_order_acquire) ? 0.0F : linear_gain;
     return WithStream("SDL_SetAudioStreamGain",
-                      [linear_gain](SDL_AudioStream* stream) {
-                        return SDL_SetAudioStreamGain(stream, linear_gain);
+                      [gain](SDL_AudioStream* stream) {
+                        return SDL_SetAudioStreamGain(stream, gain);
                       });
+  }
+
+  Status Mute() {
+    muted_.store(true, std::memory_order_release);
+    return SetGain(0.0F);
   }
 
   Status Flush() override {
@@ -263,62 +272,72 @@ class SdlAudioSink final : public AudioSink {
             ? SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK
             : static_cast<SDL_AudioDeviceID>(physical_device_id);
 
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (shutting_down_ || stream_ == nullptr || logical_device_id_ == 0) {
-      return FailedPrecondition("audio sink is shut down");
-    }
-    if (physical_device_id_ == physical_device_id) {
-      return Status::Ok();
-    }
-    switching_device_ = true;
-    shutdown_cv_.wait(lock,
-                      [this] { return active_calls_ == 0 || shutting_down_; });
-    if (shutting_down_ || stream_ == nullptr || logical_device_id_ == 0) {
-      switching_device_ = false;
-      lock.unlock();
-      shutdown_cv_.notify_all();
-      return FailedPrecondition("audio sink is shut down");
+    // Opening and closing a device can take hundreds of ms on PipeWire or
+    // Pulse, so both happen without mutex_; only the rebind blocks the
+    // playback calls.
+    std::lock_guard<std::mutex> switch_lock(switch_mutex_);
+    SDL_AudioDeviceID current = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (shutting_down_ || stream_ == nullptr || logical_device_id_ == 0) {
+        return FailedPrecondition("audio sink is shut down");
+      }
+      if (physical_device_id_ == physical_device_id) {
+        return Status::Ok();
+      }
+      current = logical_device_id_;
     }
 
-    const bool was_paused = SDL_AudioDevicePaused(logical_device_id_);
-    const SDL_AudioDeviceID replacement =
-        SDL_OpenAudioDevice(requested_device, nullptr);
+    const bool was_paused = SDL_AudioDevicePaused(current);
+    SDL_AudioDeviceID replacement = 0;
+    {
+      std::lock_guard<std::mutex> open_lock(SdlAudioDeviceOpenMutex());
+      replacement = SDL_OpenAudioDevice(requested_device, nullptr);
+    }
     if (replacement == 0) {
-      switching_device_ = false;
-      lock.unlock();
-      shutdown_cv_.notify_all();
       return SdlError("SDL_OpenAudioDevice during playback migration");
     }
     if (was_paused && !SDL_PauseAudioDevice(replacement)) {
       const Status status =
           SdlError("SDL_PauseAudioDevice during playback migration");
       SDL_CloseAudioDevice(replacement);
-      switching_device_ = false;
-      lock.unlock();
-      shutdown_cv_.notify_all();
       return status;
     }
 
-    SDL_UnbindAudioStream(stream_);
-    if (!SDL_BindAudioStream(replacement, stream_)) {
-      const Status status =
-          SdlError("SDL_BindAudioStream during playback migration");
-      (void)SDL_BindAudioStream(logical_device_id_, stream_);
-      SDL_CloseAudioDevice(replacement);
+    Status status = Status::Ok();
+    SDL_AudioDeviceID to_close = replacement;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      switching_device_ = true;
+      shutdown_cv_.wait(
+          lock, [this] { return active_calls_ == 0 || shutting_down_; });
+      // A Pause or Resume that ran while the replacement opened changed the
+      // old device after `was_paused` was read.
+      const bool paused = !shutting_down_ && stream_ != nullptr &&
+                          logical_device_id_ != 0 &&
+                          SDL_AudioDevicePaused(logical_device_id_);
+      if (shutting_down_ || stream_ == nullptr || logical_device_id_ == 0) {
+        status = FailedPrecondition("audio sink is shut down");
+      } else if (paused != was_paused &&
+                 !(paused ? SDL_PauseAudioDevice(replacement)
+                          : SDL_ResumeAudioDevice(replacement))) {
+        status = SdlError("SDL_PauseAudioDevice during playback migration");
+      } else {
+        SDL_UnbindAudioStream(stream_);
+        if (!SDL_BindAudioStream(replacement, stream_)) {
+          status = SdlError("SDL_BindAudioStream during playback migration");
+          (void)SDL_BindAudioStream(logical_device_id_, stream_);
+        } else {
+          to_close = logical_device_id_;
+          logical_device_id_ = replacement;
+          physical_device_id_ = physical_device_id;
+        }
+      }
       switching_device_ = false;
-      lock.unlock();
-      shutdown_cv_.notify_all();
-      return status;
     }
-
-    const SDL_AudioDeviceID previous = logical_device_id_;
-    logical_device_id_ = replacement;
-    physical_device_id_ = physical_device_id;
-    SDL_CloseAudioDevice(previous);
-    switching_device_ = false;
-    lock.unlock();
     shutdown_cv_.notify_all();
-    return Status::Ok();
+    SDL_CloseAudioDevice(to_close);
+    return status;
   }
 
   std::uint32_t playback_device_id() const {
@@ -429,6 +448,8 @@ class SdlAudioSink final : public AudioSink {
 
   const PcmSpec source_spec_;
   mutable std::mutex mutex_;
+  // Serializes device switches, which open and close devices without mutex_.
+  std::mutex switch_mutex_;
   mutable std::condition_variable shutdown_cv_;
   mutable std::size_t active_calls_ = 0;
   SDL_AudioStream* stream_ = nullptr;
@@ -439,6 +460,7 @@ class SdlAudioSink final : public AudioSink {
   mutable bool switching_device_ = false;
   bool shutting_down_ = false;
   bool shutdown_complete_ = false;
+  std::atomic<bool> muted_{false};
 };
 
 }  // namespace
@@ -651,6 +673,20 @@ Status SwitchSdlPlaybackDevice(std::uint32_t playback_device_id,
   return Status::Ok();
 }
 
+Status MuteSdlPlayback() {
+  SdlAudioSubsystemState& state = AudioSubsystemState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.muted = true;
+  Status result = Status::Ok();
+  for (SdlAudioSink* sink : state.live_sinks) {
+    Status status = sink->Mute();
+    if (!status.ok() && result.ok()) {
+      result = std::move(status);
+    }
+  }
+  return result;
+}
+
 Status ShutdownSdlAudioSubsystem() {
   if (!SDL_IsMainThread()) {
     return Status::Error(StatusCode::kFailedPrecondition,
@@ -673,6 +709,7 @@ Status ShutdownSdlAudioSubsystem() {
   state.configured_playback_device_id = 0;
   state.configured_playback_device_name = "default";
   state.initialized = false;
+  state.muted = false;
   return Status::Ok();
 }
 
@@ -703,7 +740,11 @@ Status CreateSdlAudioSink(const SdlAudioSinkOptions& options,
       playback_device_id == 0
           ? SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK
           : static_cast<SDL_AudioDeviceID>(playback_device_id);
-  const SDL_AudioDeviceID logical_device = SDL_OpenAudioDevice(device, nullptr);
+  SDL_AudioDeviceID logical_device = 0;
+  {
+    std::lock_guard<std::mutex> open_lock(SdlAudioDeviceOpenMutex());
+    logical_device = SDL_OpenAudioDevice(device, nullptr);
+  }
   if (logical_device == 0) {
     return SdlError("SDL_OpenAudioDevice");
   }
@@ -746,6 +787,13 @@ Status CreateSdlAudioSink(const SdlAudioSinkOptions& options,
   if (!status.ok()) {
     delete implementation;
     return status;
+  }
+  {
+    SdlAudioSubsystemState& state = AudioSubsystemState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.muted) {
+      (void)implementation->Mute();
+    }
   }
   sink->reset(implementation);
   return Status::Ok();

@@ -204,7 +204,25 @@ bool ValidatePresentEvidence(CanaryGraphicsBackend backend,
     *error = "graphics readiness log contains a fatal process failure";
     return false;
   }
+  // A build can reach the home screen without a library a feature needs, as
+  // 2.749 did without its voice chat library.
+  constexpr std::string_view kMissingLibrary = "dlopen failed: library \"";
+  if (const std::size_t at = log.find(kMissingLibrary); at != log.npos) {
+    const std::size_t name = at + kMissingLibrary.size();
+    *error = "Roblox could not load " +
+             std::string(log.substr(name, log.find('"', name) - name));
+    return false;
+  }
   return true;
+}
+
+std::string FatalReason(const std::string& log) {
+  constexpr std::string_view kPrefix = "[FATAL] ";
+  const std::size_t start = log.find(kPrefix);
+  if (start == std::string::npos) return {};
+  const std::size_t begin = start + kPrefix.size();
+  const std::size_t end = log.find('\n', begin);
+  return log.substr(begin, end == std::string::npos ? end : end - begin);
 }
 
 }  // namespace
@@ -544,6 +562,8 @@ CanaryResult RunReadinessCanary(const CanaryOptions& options) {
       result.teardown_crash = true;
     } else if (driver_teardown_crash && !log_error.empty()) {
       result.error += "; " + log_error;
+    } else if (const std::string fatal = FatalReason(log); !fatal.empty()) {
+      result.error += "; " + fatal;
     }
     return result;
   }

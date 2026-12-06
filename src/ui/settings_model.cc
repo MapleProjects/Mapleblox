@@ -8,6 +8,7 @@
 #include <set>
 #include <system_error>
 
+#include "mocktail/graphics/present_mode_resolve.h"
 #include "runtime/device_profile.h"
 #include "runtime/frame_rate_policy.h"
 #include "runtime/runtime_config.h"
@@ -23,6 +24,28 @@ namespace {
 Setting Live(Setting setting) {
   setting.live = true;
   return setting;
+}
+
+// Followed by LiveConfigReloader. The mic row is not: turning it on or off
+// still takes a restart.
+std::vector<SettingsPage> MarkLive(std::vector<SettingsPage> pages) {
+  constexpr std::string_view kDiscord = "integrations.discord_rpc.";
+  for (SettingsPage& page : pages) {
+    for (SettingsGroup& group : page.groups) {
+      for (Setting& setting : group.settings) {
+        const std::string_view key = setting.key;
+        const bool presence = key.substr(0, kDiscord.size()) == kDiscord &&
+                              key != "integrations.discord_rpc.enabled";
+        if (presence || key == "window.title" || key == "input.raw_mouse" ||
+            key == "input.controller_deadzone" ||
+            key == "performance.memory_limit_mb" ||
+            key == "audio.output_device") {
+          setting.live = true;
+        }
+      }
+    }
+  }
+  return pages;
 }
 
 Setting ConfirmOff(Setting setting, std::string_view title,
@@ -469,7 +492,7 @@ bool IsUtf8Text(std::string_view text) {
 }  // namespace
 
 const std::vector<SettingsPage>& SettingsPages() {
-  static const std::vector<SettingsPage> pages = {
+  static std::vector<SettingsPage> built = {
       {"graphics",
        "Graphics",
        "video-display-symbolic",
@@ -517,6 +540,22 @@ const std::vector<SettingsPage>& SettingsPages() {
                  },
                  "",
                  {}},
+                {"graphics.present_mode",
+                 "Present mode",
+                 "Overrides VSync when set. Mailbox stops tearing and, where "
+                 "the driver allows it, does not cap the frame rate. Requires "
+                 "a restart.",
+                 SettingKind::kChoice,
+                 {
+                     {"", "Default"},
+                     {"fifo", "FIFO"},
+                     {"mailbox", "Mailbox"},
+                     {"immediate", "Immediate"},
+                 },
+                 "",
+                 {
+                     {"auto", ""},
+                 }},
                 ConfirmOff(
                   {"graphics.texture_compression",
                   "Compress Textures",
@@ -676,6 +715,21 @@ const std::vector<SettingsPage>& SettingsPages() {
             false,
             {},
             3},
+           {"Controller",
+            {
+                {"input.controller_deadzone",
+                 "Stick deadzone",
+                 "How far a stick moves before it counts, in percent. Raise "
+                 "it if the camera or character drifts on its own.",
+                 SettingKind::kNumber,
+                 {},
+                 "5",
+                 {},
+                 0,
+                 runtime::kMaximumControllerDeadzone,
+                 1,
+                 "Off"},
+            }},
            {"Device",
             {
                 {kDeviceKey,
@@ -722,6 +776,21 @@ const std::vector<SettingsPage>& SettingsPages() {
             "One font for Roblox's menus and games. Emoji and other scripts "
             "keep Roblox's fonts. A new pick shows the next time Mapleblox "
             "starts."},
+           {"Cursors",
+            {
+                {"cursor",
+                 "Cursors",
+                 "",
+                 SettingKind::kCursor,
+                 {},
+                 "",
+                 {}},
+            },
+            {},
+            {},
+            false,
+            "Click one to pick a PNG, right-click it for Roblox's. A new pick "
+            "shows the next time Mapleblox starts."},
            {"Sky",
             {
                 {"sky",
@@ -745,6 +814,29 @@ const std::vector<SettingsPage>& SettingsPages() {
             "The sky in games. A new pick shows the next time Mapleblox "
             "starts. Right-click a sky to remove it."},
        }},
+      {"sounds",
+       "Sounds",
+       "audio-volume-high-symbolic",
+       "Customize",
+       {
+           {"Character sounds",
+            {
+                {"sound_death", "Death", "", SettingKind::kSound, {}, "", {}},
+                {"sound_jump", "Jump", "", SettingKind::kSound, {}, "", {}},
+                {"sound_landing", "Landing", "", SettingKind::kSound, {}, "", {}},
+                {"sound_footsteps", "Footsteps", "", SettingKind::kSound, {}, "", {}},
+                {"sound_falling", "Falling", "", SettingKind::kSound, {}, "", {}},
+                {"sound_swimming", "Swimming", "", SettingKind::kSound, {}, "", {}},
+                {"sound_getting_up", "Getting up", "", SettingKind::kSound, {}, "", {}},
+                {"sound_splash", "Splash", "", SettingKind::kSound, {}, "", {}},
+            },
+            {},
+            {},
+            false,
+            "Pick an OGG, MP3 or WAV for any of these. A new pick plays the "
+            "next time Mapleblox starts. Games that bring their own sounds "
+            "keep them."},
+       }},
       {"files",
        "Files",
        "folder-symbolic",
@@ -754,7 +846,7 @@ const std::vector<SettingsPage>& SettingsPages() {
             {
                 {"assets.overlay",
                  "Custom assets",
-                 "Use the cursors, fonts and sky in the asset folder.",
+                 "Use the cursors, fonts, sounds and sky in the asset folder.",
                  SettingKind::kToggle,
                  {},
                  "true",
@@ -929,13 +1021,20 @@ const std::vector<SettingsPage>& SettingsPages() {
                 {"integrations.discord_rpc.show_elapsed_time",
                  "Show elapsed time", "", SettingKind::kToggle, {}, "true",
                  {}},
+                {"integrations.discord_rpc.app",
+                 "Discord app",
+                 "Roblox shows your activity as Roblox itself.",
+                 SettingKind::kChoice,
+                 {{"nightcap", "Mapleblox"}, {"roblox", "Roblox"}},
+                 "nightcap",
+                 {}},
                 {"integrations.discord_rpc.application_id",
                  "Application ID", "", SettingKind::kText, {}, "", {}},
             },
             {},
             {},
             false,
-            "Empty Application ID uses Mapleblox's own Discord app."},
+            "Empty Application ID uses the Discord app picked above."},
            {"Join button",
             {
                 {"integrations.discord_rpc.join.enabled",
@@ -1033,6 +1132,8 @@ const std::vector<SettingsPage>& SettingsPages() {
             "Empty CA certificate uses Fleasion's own, in "
             "~/.config/Fleasion/proxy_ca."},
        }},
+      // Built by plugins_page.cc from plugins/, not from config.yaml.
+      {"plugins", "Plugins", "view-app-grid-symbolic", "Integrations", {}},
       {"advanced",
        "Advanced",
        "applications-engineering-symbolic",
@@ -1068,13 +1169,6 @@ const std::vector<SettingsPage>& SettingsPages() {
                      {"auto", "Automatic"},
                  },
                  "apk-pure",
-                 {}},
-                {"updates.launch_after_update",
-                 "Start Mapleblox after a scripted update",
-                 "Used by scripts/auto_update_roblox.sh.",
-                 SettingKind::kToggle,
-                 {},
-                 "false",
                  {}},
             }},
            {"Device identity",
@@ -1146,7 +1240,36 @@ const std::vector<SettingsPage>& SettingsPages() {
                  {}},
             }},
        }},
+      {"about",
+       "About",
+       "help-about-symbolic",
+       "Other",
+       {
+           {"Updates",
+            {
+                {"nightcap_release",
+                 "Newest release",
+                 "",
+                 SettingKind::kNightcapRelease,
+                 {},
+                 "",
+                 {}},
+                {"updates.nightcap",
+                 "Install updates",
+                 "Automatic installs a new AppImage by itself; other installs "
+                 "update from the row above. Off never checks GitHub.",
+                 SettingKind::kChoice,
+                 {
+                     {"auto", "Automatic"},
+                     {"notify", "Tell me"},
+                     {"off", "Off"},
+                 },
+                 "auto",
+                 {}},
+            }},
+       }},
   };
+  static const std::vector<SettingsPage> pages = MarkLive(std::move(built));
   return pages;
 }
 
@@ -1264,6 +1387,14 @@ std::string FleasionStatus(FleasionState state, int port) {
 
 bool ToggleState(const Setting& setting, std::string_view value) {
   return (value.empty() ? setting.default_value : value) == "true";
+}
+
+std::string PresentModeDefaultLabel(std::string_view vsync,
+                                    std::string_view frame_rate_limit) {
+  return graphics::ResolvePresentModePolicy(vsync, frame_rate_limit) ==
+                 graphics::PresentModePolicy::kUnthrottled
+             ? "Default (Immediate)"
+             : "Default (VSync)";
 }
 
 FrameRate ParseFrameRate(std::string_view value) {
@@ -1408,7 +1539,14 @@ bool SettingsDocument::IsActive(std::string_view key) const {
   if (key == kProxyPasswordKey && Value(kProxyUsernameKey).empty()) {
     return false;
   }
-  if ((key == "sky" || key == "font") && !IsSwitchedOn("assets.overlay")) {
+  if ((key == "sky" || key == "font" || key == "cursor") &&
+      !IsSwitchedOn("assets.overlay")) {
+    return false;
+  }
+  if (key.substr(0, 6) == "sound_" && !IsSwitchedOn("assets.overlay")) {
+    return false;
+  }
+  if (key == "cursor" && IsSwitchedOn("input.system_cursor")) {
     return false;
   }
   if (key == "overlay.location_offset" && !IsSwitchedOn("overlay.location")) {
@@ -1422,6 +1560,11 @@ bool SettingsDocument::IsActive(std::string_view key) const {
       Value("integrations.fleasion.proxy_mode") == "hosts") {
     return false;
   }
+  if (key == "graphics.present_mode" &&
+      runtime::RuntimeConfig::ParseGraphicsBackend(Value("graphics.backend")) ==
+          runtime::GraphicsBackend::kSystem) {
+    return false;
+  }
   for (std::size_t dot = key.find('.'); dot != std::string_view::npos;
        dot = key.find('.', dot + 1)) {
     const std::string switch_key = std::string(key.substr(0, dot)) + ".enabled";
@@ -1433,6 +1576,12 @@ bool SettingsDocument::IsActive(std::string_view key) const {
     }
   }
   return true;
+}
+
+std::string SettingsDocument::DefaultChoiceLabel(const Setting& setting) const {
+  if (setting.key != "graphics.present_mode") return {};
+  return PresentModeDefaultLabel(Value("graphics.vsync"),
+                                 Value("graphics.frame_rate_limit"));
 }
 
 bool SettingsDocument::IsChanged(const Setting& setting) const {
@@ -1463,8 +1612,11 @@ bool SettingsDocument::IsChanged(const Setting& setting) const {
     case SettingKind::kEditor:
     case SettingKind::kFolder:
     case SettingKind::kCache:
+    case SettingKind::kNightcapRelease:
     case SettingKind::kSky:
     case SettingKind::kFont:
+    case SettingKind::kCursor:
+    case SettingKind::kSound:
       return false;
   }
   return false;

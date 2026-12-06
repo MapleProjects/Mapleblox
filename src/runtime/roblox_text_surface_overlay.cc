@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "runtime/hud_font.h"
+#include "runtime/hud_panel_layers.h"
 #include "runtime/roblox_text_font_resolver.h"
 #include "runtime/server_info_overlay.h"
 
@@ -513,12 +515,17 @@ Status RobloxTextSurfaceOverlay::RasterizeLocked() {
       static_cast<std::size_t>(width * height * 4), 0);
   const int frame_width = static_cast<int>(width);
   const int frame_height = static_cast<int>(height);
-  // Use Roblox's text bounds directly. Extra padding shifts the native text
-  // origin, scrolls long lines too early and clips compact chat fields.
-  const int clip_left = 0;
-  const int clip_right = frame_width;
-  const int clip_top = 0;
-  const int clip_bottom = frame_height;
+  // Apply only the UIPadding Roblox reports in NativeTextBoxInfo; when unset
+  // (0), use Roblox's text bounds directly. Clamp so padding can never invert
+  // or collapse the drawable clip box.
+  const int clip_left =
+      std::clamp(presentation.padding_left, 0, std::max(0, frame_width - 1));
+  const int clip_right = std::clamp(frame_width - presentation.padding_right,
+                                    clip_left + 1, frame_width);
+  const int clip_top =
+      std::clamp(presentation.padding_top, 0, std::max(0, frame_height - 1));
+  const int clip_bottom = std::clamp(frame_height - presentation.padding_bottom,
+                                     clip_top + 1, frame_height);
   const int available_width = std::max(1, clip_right - clip_left);
   const bool wrapped_layout =
       presentation.multiline || presentation.text_wrapped;
@@ -612,7 +619,8 @@ Status RobloxTextSurfaceOverlay::RasterizeLocked() {
     }
     int text_y = clip_top;
     if (presentation.y_alignment == 1) {
-      text_y = std::max(clip_top, (frame_height - text_height) / 2);
+      text_y = std::max(
+          clip_top, clip_top + ((clip_bottom - clip_top) - text_height) / 2);
     } else if (presentation.y_alignment == 2) {
       text_y = std::max(clip_top, clip_bottom - text_height);
     }
@@ -727,7 +735,7 @@ Status RobloxTextSurfaceOverlay::OpenFontsLocked(std::int32_t font,
   std::vector<TTF_Font*> opened;
   opened.reserve(files.size());
   for (const std::string& file : files) {
-    TTF_Font* candidate = TTF_OpenFont(file.c_str(), point_size);
+    TTF_Font* candidate = OpenTtfFont(file.c_str(), point_size);
     if (candidate != nullptr) {
       opened.push_back(candidate);
     }
@@ -753,7 +761,7 @@ void RobloxTextSurfaceOverlay::CloseFontsLocked() {
     TTF_ClearFallbackFonts(fonts_.front());
     for (auto iterator = fonts_.rbegin(); iterator != fonts_.rend();
          ++iterator) {
-      TTF_CloseFont(*iterator);
+      CloseTtfFont(*iterator);
     }
     fonts_.clear();
   }
@@ -788,7 +796,8 @@ void RobloxTextSurfaceOverlay::RecordFailureLocked(Status status) {
 extern "C" bool mocktail_text_overlay_may_present() {
   return mocktail::runtime::g_overlay_may_present.load(
              std::memory_order_acquire) ||
-         mocktail::runtime::ServerInfoOverlay::MayPresent();
+         mocktail::runtime::ServerInfoOverlay::MayPresent() ||
+         mocktail::runtime::HudPanelLayers::Any();
 }
 
 extern "C" bool mocktail_text_overlay_query(
@@ -810,11 +819,48 @@ extern "C" bool mocktail_text_overlay_query(
   return false;
 }
 
+extern "C" std::uint32_t nightcap_text_overlay_query_layers(
+    MocktailTextOverlayFrameInfo* frames, std::uint32_t capacity) {
+  if (frames == nullptr || capacity == 0) {
+    return 0;
+  }
+  MocktailTextOverlayFrameInfo text{};
+  {
+    std::lock_guard<std::mutex> lock(
+        mocktail::runtime::g_active_overlay_mutex);
+    if (mocktail::runtime::g_active_overlay == nullptr ||
+        !mocktail::runtime::g_active_overlay->QueryFrame(&text)) {
+      text.visible = 0;
+    }
+  }
+  std::uint32_t count = 0;
+  // While typing, the text box replaces the HUD, as the single query does.
+  MocktailTextOverlayFrameInfo server_info{};
+  if (text.visible == 0 &&
+      mocktail::runtime::ServerInfoOverlay::QueryFrame(&server_info) &&
+      server_info.visible != 0) {
+    frames[count++] = server_info;
+  }
+  // The text box keeps the top slot even when panels fill the rest.
+  const std::uint32_t text_slot = text.visible != 0 ? 1 : 0;
+  if (count + text_slot < capacity) {
+    count += mocktail::runtime::HudPanelLayers::Query(
+        frames + count, capacity - count - text_slot);
+  }
+  if (text.visible != 0 && count < capacity) {
+    frames[count++] = text;
+  }
+  return count;
+}
+
 extern "C" bool mocktail_text_overlay_copy(std::uint64_t revision, void* rgba,
                                            std::size_t rgba_capacity) {
   if ((revision & mocktail::runtime::ServerInfoOverlay::kRevisionBit) != 0) {
     return mocktail::runtime::ServerInfoOverlay::CopyFrame(revision, rgba,
                                                           rgba_capacity);
+  }
+  if ((revision & mocktail::runtime::HudPanelLayers::kRevisionBit) != 0) {
+    return mocktail::runtime::HudPanelLayers::Copy(revision, rgba, rgba_capacity);
   }
   std::lock_guard<std::mutex> lock(mocktail::runtime::g_active_overlay_mutex);
   return mocktail::runtime::g_active_overlay != nullptr &&
