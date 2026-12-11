@@ -1,6 +1,7 @@
 // Modified by vii from komaruworld/mocktail. See README "About this fork".
 #include "runtime/runtime_config.h"
 #include "runtime/system_proxy.h"
+#include "vulkan_icd_fixture.h"
 
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -20,9 +21,16 @@ namespace {
 
 class MapEnvironment final : public Environment {
  public:
+  // Pins a Vulkan ICD unless the test asks for a specific one, so the backend
+  // decision does not depend on what the machine running the tests has.
   explicit MapEnvironment(
-      std::unordered_map<std::string, std::string> values = {})
-      : values_(std::move(values)) {}
+      std::unordered_map<std::string, std::string> values = {}) {
+    if (values.find("VK_DRIVER_FILES") == values.end() &&
+        values.find("VK_ICD_FILENAMES") == values.end()) {
+      values["VK_DRIVER_FILES"] = test::PinnedVulkanIcdPath();
+    }
+    values_ = std::move(values);
+  }
 
   std::optional<std::string> Get(std::string_view name) const override {
     const auto found = values_.find(std::string(name));
@@ -34,31 +42,6 @@ class MapEnvironment final : public Environment {
 
  private:
   std::unordered_map<std::string, std::string> values_;
-};
-
-// A Vulkan ICD manifest that exists, so the host probe sees a driver without
-// depending on what the machine running the tests has installed.
-class TemporaryIcd {
- public:
-  TemporaryIcd() {
-    static int counter = 0;
-    path_ = std::filesystem::temp_directory_path() /
-            ("mapleblox-icd-" + std::to_string(::getpid()) + "-" +
-             std::to_string(counter++) + ".json");
-    std::ofstream out(path_);
-    out << "{\"ICD\":{\"api_version\":\"1.3.0\"}}\n";
-  }
-  ~TemporaryIcd() {
-    std::error_code error;
-    std::filesystem::remove(path_, error);
-  }
-  TemporaryIcd(const TemporaryIcd&) = delete;
-  TemporaryIcd& operator=(const TemporaryIcd&) = delete;
-
-  const std::filesystem::path& path() const { return path_; }
-
- private:
-  std::filesystem::path path_;
 };
 
 TEST(RuntimeConfigTest, UsesSupportedDefaults) {
@@ -497,7 +480,7 @@ TEST(RuntimeConfigTest, FallsBackToOpenGlWhenTheHostHasNoVulkan) {
   // there is no driver, so the probe must agree and pick the only backend that
   // still works without Vulkan.
   const MapEnvironment environment(
-      {{"VK_DRIVER_FILES", "/nonexistent/mapleblox-no-icd.json"}});
+      {{"VK_DRIVER_FILES", test::MissingVulkanIcdPath()}});
   const RuntimeConfig config = RuntimeConfig::FromEnvironment(environment);
 
   EXPECT_EQ(config.graphics_backend_name(), "opengl");
@@ -505,8 +488,8 @@ TEST(RuntimeConfigTest, FallsBackToOpenGlWhenTheHostHasNoVulkan) {
 }
 
 TEST(RuntimeConfigTest, UsesDirectVulkanWhenTheHostExposesAnIcd) {
-  TemporaryIcd icd;
-  const MapEnvironment environment({{"VK_DRIVER_FILES", icd.path().string()}});
+  const MapEnvironment environment(
+      {{"VK_DRIVER_FILES", test::PinnedVulkanIcdPath()}});
   const RuntimeConfig config = RuntimeConfig::FromEnvironment(environment);
 
   EXPECT_EQ(config.graphics_backend_name(), "direct-vulkan");
@@ -514,9 +497,8 @@ TEST(RuntimeConfigTest, UsesDirectVulkanWhenTheHostExposesAnIcd) {
 }
 
 TEST(RuntimeConfigTest, ReadsTheLegacyIcdVariableToo) {
-  TemporaryIcd icd;
   const MapEnvironment environment(
-      {{"VK_ICD_FILENAMES", icd.path().string()}});
+      {{"VK_ICD_FILENAMES", test::PinnedVulkanIcdPath()}});
   const RuntimeConfig config = RuntimeConfig::FromEnvironment(environment);
 
   EXPECT_EQ(config.graphics_backend_name(), "direct-vulkan");

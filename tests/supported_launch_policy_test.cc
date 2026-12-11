@@ -1,5 +1,6 @@
 #include "runtime/graphics_launch_policy.h"
 #include "runtime/supported_launch_policy.h"
+#include "vulkan_icd_fixture.h"
 
 #include <gtest/gtest.h>
 #include <sys/wait.h>
@@ -205,6 +206,11 @@ int RunGraphicsPolicyProbe(const char* backend) {
       setenv("MOCKTAIL_GRAPHICS_BACKEND", backend, 1) != 0) {
     return 21;
   }
+  // Pin a Vulkan ICD: the runtime picks the backend from the host, and a CI
+  // runner has no driver installed.
+  if (setenv("VK_DRIVER_FILES", test::PinnedVulkanIcdPath().c_str(), 1) != 0) {
+    return 21;
+  }
   const ProcessEnvironment environment;
   RuntimeConfig config = RuntimeConfig::FromEnvironment(environment);
   std::string error;
@@ -294,6 +300,9 @@ TEST(GraphicsLaunchPolicyTest, KeepsMesaPresentDefaultsUnlessModeIsExplicit) {
   if (child == 0) {
     setenv("MOCKTAIL_GRAPHICS_BACKEND", "direct-vulkan", 1);
     unsetenv("MOCKTAIL_FRAME_RATE_LIMIT");
+    // Pin a Vulkan ICD: the runtime picks the backend from the host, and a CI
+    // runner has no driver installed.
+    setenv("VK_DRIVER_FILES", test::PinnedVulkanIcdPath().c_str(), 1);
     const ProcessEnvironment environment;
     struct Case {
       const char* mode;
@@ -331,6 +340,16 @@ TEST(GraphicsLaunchPolicyTest, KeepsMesaPresentDefaultsUnlessModeIsExplicit) {
 int RunVulkanFallbackProbe(HostVulkanProbe probe) {
   if (!ClearGraphicsEnvironment() ||
       setenv("MOCKTAIL_GRAPHICS_BACKEND", "direct-vulkan", 1) != 0) {
+    return 30;
+  }
+  // The runtime picks the backend from the host, so pin the ICD the case is
+  // about: a manifest that exists for the Vulkan path, a missing one for the
+  // OpenGL path. Without this the result depends on what the machine running
+  // the tests has installed.
+  const std::string& icd = probe == HardwareVulkan
+                               ? test::PinnedVulkanIcdPath()
+                               : test::MissingVulkanIcdPath();
+  if (setenv("VK_DRIVER_FILES", icd.c_str(), 1) != 0) {
     return 30;
   }
   const ProcessEnvironment environment;

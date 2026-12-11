@@ -15,6 +15,7 @@
 
 #include "runtime/runtime_config_bootstrap.h"
 #include "runtime/runtime_config_file.h"
+#include "vulkan_icd_fixture.h"
 
 namespace mocktail {
 namespace runtime {
@@ -22,7 +23,10 @@ namespace {
 
 class EmptyEnvironment final : public Environment {
  public:
-  std::optional<std::string> Get(std::string_view) const override {
+  std::optional<std::string> Get(std::string_view name) const override {
+    // Pins a Vulkan ICD so the backend decision does not depend on what the
+    // machine running the tests has installed.
+    if (name == "VK_DRIVER_FILES") return test::PinnedVulkanIcdPath();
     return std::nullopt;
   }
 };

@@ -1,5 +1,6 @@
 // Modified by vii from komaruworld/mocktail. See README "About this fork".
 #include "runtime/runtime_config_file.h"
+#include "vulkan_icd_fixture.h"
 
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -28,9 +29,16 @@ namespace {
 
 class MapEnvironment final : public Environment {
  public:
+  // Pins a Vulkan ICD unless the test asks for a specific one, so the backend
+  // decision does not depend on what the machine running the tests has.
   explicit MapEnvironment(
-      std::unordered_map<std::string, std::string> values = {})
-      : values_(std::move(values)) {}
+      std::unordered_map<std::string, std::string> values = {}) {
+    if (values.find("VK_DRIVER_FILES") == values.end() &&
+        values.find("VK_ICD_FILENAMES") == values.end()) {
+      values["VK_DRIVER_FILES"] = test::PinnedVulkanIcdPath();
+    }
+    values_ = std::move(values);
+  }
 
   std::optional<std::string> Get(std::string_view name) const override {
     const auto found = values_.find(std::string(name));
