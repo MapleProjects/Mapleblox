@@ -153,18 +153,26 @@ TEST(RuntimeConfigBootstrapTest,
            "# String (default: roblox): use Roblox's saved account theme. "
            "Supported\n  # overrides: dark, light, or system (follow the "
            "desktop color scheme).\n  theme: roblox",
-           "# Recommended values: direct-vulkan, opengl, system, "
-           "angle-vulkan.\n  backend: direct-vulkan",
+           "# String (read-only): Mapleblox picks the backend from your "
+           "hardware. It uses\n  # direct-vulkan when the host exposes a "
+           "Vulkan ICD manifest and a loader, and\n  # opengl otherwise. The "
+           "value here is accepted for compatibility and then\n  # ignored.\n"
+           "  backend: direct-vulkan",
            "# in Roblox's own settings, since Roblox stops the scheduler flag "
            "at 240.\n  # frame_rate_limit: -1",
            "# Optional presentation synchronization override: auto, on, or "
            "off. auto\n  # presents through the lowest-latency synchronized "
            "mode the driver offers\n  # unless frame_rate_limit is unlimited.\n"
            "  # vsync: off",
-           "# physical CPU core. A place's Lua/main thread can still remain "
-           "serial.\n  multithreaded_rendering: false",
-           "# sizes and coalesces midphase work. Supported: auto, latency, "
-           "throughput.\n  physics_worker_mode: throughput",
+           "# Boolean (read-only): Mapleblox always sizes Roblox's scheduler "
+           "and render\n  # queues from every physical CPU core. A place's "
+           "Lua/main thread can still\n  # remain serial. The value here is "
+           "accepted for compatibility and then\n  # ignored.\n"
+           "  multithreaded_rendering: true",
+           "# String (read-only): Mapleblox always uses `throughput`, which "
+           "makes every\n  # physical core available to Roblox worker pools. "
+           "The value here is accepted\n  # for compatibility and then "
+           "ignored.\n  physics_worker_mode: throughput",
            "# Integer MiB (default: 0): hard RAM cap for the Mapleblox process "
            "tree.\n  # 0 disables the cap.",
            "# String (default: auto): request Feral GameMode when its host "

@@ -1441,6 +1441,36 @@ TEST_F(SettingsModelTest, ANewFileHasNoChangedRows) {
   }
 }
 
+TEST_F(SettingsModelTest, TheRuntimeOwnedRowsAreMarkedForced) {
+  // Mapleblox decides these from the host, so the UI must not offer an edit
+  // that the next launch silently discards.
+  const std::vector<std::string_view> expected = {
+      "graphics.backend",
+      "performance.multithreaded_rendering",
+      "performance.physics_worker_mode",
+  };
+  std::vector<std::string_view> forced;
+  for (const SettingsPage& page : SettingsPages()) {
+    for (const SettingsGroup& group : page.groups) {
+      for (const Setting& setting : group.settings) {
+        if (setting.forced) forced.push_back(setting.key);
+      }
+    }
+  }
+  EXPECT_EQ(forced, expected);
+}
+
+TEST_F(SettingsModelTest, AForcedRowStillShowsTheEffectiveValue) {
+  SettingsDocument document(file_);
+  std::string error;
+  ASSERT_TRUE(document.Load(&error)) << error;
+  // The template ships the values the runtime will use, so a fresh file shows
+  // them without looking edited.
+  EXPECT_EQ(document.Value("graphics.backend"), "direct-vulkan");
+  EXPECT_EQ(document.Value("performance.multithreaded_rendering"), "true");
+  EXPECT_EQ(document.Value("performance.physics_worker_mode"), "throughput");
+}
+
 std::size_t ChangedCount(const SettingsDocument& document) {
   std::size_t count = 0;
   for (const SettingsPage& page : SettingsPages()) {

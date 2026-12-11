@@ -73,6 +73,9 @@ struct Setting {
   // A kToggle that asks before it is turned off. Empty for no question.
   std::string_view confirm_off_title = {};
   std::string_view confirm_off_body = {};
+  // The runtime overrides this key, so the row shows the effective value and
+  // refuses edits instead of pretending the file can change it.
+  bool forced = false;
 };
 
 struct SettingsGroup {

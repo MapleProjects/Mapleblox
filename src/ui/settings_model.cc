@@ -491,6 +491,32 @@ bool IsUtf8Text(std::string_view text) {
 
 }  // namespace
 
+namespace {
+
+// Mapleblox policy: the runtime decides these from the host, so the file value
+// is parsed for compatibility and then overridden. The rows stay visible so the
+// effective value is discoverable, but they refuse edits.
+constexpr std::string_view kForcedSettingKeys[] = {
+    "graphics.backend",
+    "performance.multithreaded_rendering",
+    "performance.physics_worker_mode",
+};
+
+std::vector<SettingsPage> MarkForcedSettings(std::vector<SettingsPage> pages) {
+  for (SettingsPage& page : pages) {
+    for (SettingsGroup& group : page.groups) {
+      for (Setting& setting : group.settings) {
+        for (const std::string_view key : kForcedSettingKeys) {
+          if (setting.key == key) setting.forced = true;
+        }
+      }
+    }
+  }
+  return pages;
+}
+
+}  // namespace
+
 const std::vector<SettingsPage>& SettingsPages() {
   static std::vector<SettingsPage> built = {
       {"graphics",
@@ -502,7 +528,8 @@ const std::vector<SettingsPage>& SettingsPages() {
             {
                 {"graphics.backend",
                  "Graphics backend",
-                 "Use OpenGL if your GPU has no working Vulkan driver.",
+                 "Chosen from your hardware: Vulkan when your driver provides "
+                 "it, OpenGL otherwise.",
                  SettingKind::kChoice,
                  {
                      {"direct-vulkan", "Vulkan"},
@@ -884,15 +911,14 @@ const std::vector<SettingsPage>& SettingsPages() {
             {
                 {"performance.multithreaded_rendering",
                  "Multithreaded rendering",
-                 "Size Roblox's render queues from every CPU core.",
+                 "Always on: Roblox's queues are sized from every CPU core.",
                  SettingKind::kToggle,
                  {},
-                 "false",
+                 "true",
                  {}},
                 {"performance.physics_worker_mode",
                  "Physics workers",
-                 "Throughput gives Roblox every core. Latency keeps Roblox's "
-                 "own pool sizes.",
+                 "Always throughput: Roblox gets every core.",
                  SettingKind::kChoice,
                  {
                      {"throughput", "Throughput"},
@@ -1269,7 +1295,8 @@ const std::vector<SettingsPage>& SettingsPages() {
             }},
        }},
   };
-  static const std::vector<SettingsPage> pages = MarkLive(std::move(built));
+  static const std::vector<SettingsPage> pages = MarkForcedSettings(
+      MarkLive(std::move(built)));
   return pages;
 }
 

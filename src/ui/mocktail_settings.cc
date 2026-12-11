@@ -2827,6 +2827,15 @@ void AddRow(SettingsWindow* window, GtkWidget* container,
     }
   }
   SetRowText(row.widget, setting.title, setting.subtitle);
+  // A forced row shows the value the runtime will use, but the file cannot
+  // change it, so the control refuses edits instead of silently discarding
+  // them on the next launch.
+  if (setting.forced) {
+    gtk_widget_set_sensitive(row.widget, FALSE);
+    gtk_widget_set_tooltip_text(
+        row.widget, "Mapleblox sets this from your hardware and ignores the "
+                    "configuration file.");
+  }
   if (setting.kind == SettingKind::kCache) StartCacheJob(window, false);
   if (setting.kind == SettingKind::kNightcapRelease) {
     StartNightcapJob(window, NightcapJob::kShow);

@@ -41,9 +41,10 @@ appearance:
   theme: roblox
 
 graphics:
-  # String (default: direct-vulkan): graphics backend. Use opengl on hardware
-  # without a working Vulkan driver; OpenGL ES 3.0 or newer is required.
-  # Recommended values: direct-vulkan, opengl, system, angle-vulkan.
+  # String (read-only): Mapleblox picks the backend from your hardware. It uses
+  # direct-vulkan when the host exposes a Vulkan ICD manifest and a loader, and
+  # opengl otherwise. The value here is accepted for compatibility and then
+  # ignored.
   backend: direct-vulkan
   # Optional string or integer: Mapleblox frame-rate override. Leave commented
   # (or use -1) to let Roblox Basic Settings own the cap. Supported overrides:
@@ -71,12 +72,14 @@ assets:
   texture_overrides: true
 
 performance:
-  # Boolean (default: false): size Roblox scheduler/render queues from every
-  # physical CPU core. A place's Lua/main thread can still remain serial.
-  multithreaded_rendering: false
-  # String (default: throughput): `throughput` makes every physical core
-  # available to Roblox worker pools; `latency` preserves Roblox-managed pool
-  # sizes and coalesces midphase work. Supported: auto, latency, throughput.
+  # Boolean (read-only): Mapleblox always sizes Roblox's scheduler and render
+  # queues from every physical CPU core. A place's Lua/main thread can still
+  # remain serial. The value here is accepted for compatibility and then
+  # ignored.
+  multithreaded_rendering: true
+  # String (read-only): Mapleblox always uses `throughput`, which makes every
+  # physical core available to Roblox worker pools. The value here is accepted
+  # for compatibility and then ignored.
   physics_worker_mode: throughput
   # Integer MiB (default: 0): hard RAM cap for the Mapleblox process tree.
   # 0 disables the cap. cgroup v2 also disables swap; other Linux systems use
