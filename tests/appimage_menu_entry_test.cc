@@ -62,9 +62,9 @@ class AppImageMenuEntryTest : public ::testing::Test {
     paths_.declined_marker = root_ / "state/mocktail/appimage-menu-declined";
     paths_.installed_entry_dirs = {root_ / "data/applications",
                                    root_ / "usr/share/applications"};
-    app_image_ = root_ / "Apps/Nightcap-x86_64.AppImage";
+    app_image_ = root_ / "Apps/Mapleblox-x86_64.AppImage";
     Write(app_image_, "elf", true);
-    icon_ = root_ / "mount/io.github.CoderDayton.nightcap.svg";
+    icon_ = root_ / "mount/io.github.MapleProjects.mapleblox.svg";
     Write(icon_, "<svg/>", false);
   }
 
@@ -135,7 +135,7 @@ TEST_F(AppImageMenuEntryTest, RemovesTheEntryOnceTheAppImageIsGone) {
 TEST_F(AppImageMenuEntryTest, MovesTheEntryToTheAppImageThatReplacedIt) {
   Run(app_image_, true);
   fs::remove(app_image_);
-  const fs::path moved = root_ / "Downloads/Nightcap-x86_64.AppImage";
+  const fs::path moved = root_ / "Downloads/Mapleblox-x86_64.AppImage";
   Write(moved, "elf", true);
   EXPECT_EQ(Run(moved, false).action, AppImageMenuAction::kMoved);
   EXPECT_EQ(asked_, 1);
@@ -145,7 +145,7 @@ TEST_F(AppImageMenuEntryTest, MovesTheEntryToTheAppImageThatReplacedIt) {
 
 TEST_F(AppImageMenuEntryTest, LeavesAnEntryForAnotherAppImageThatStillExists) {
   Run(app_image_, true);
-  const fs::path nightly = root_ / "Apps/Nightcap-nightly-x86_64.AppImage";
+  const fs::path nightly = root_ / "Apps/Mapleblox-nightly-x86_64.AppImage";
   Write(nightly, "elf", true);
   EXPECT_EQ(Run(nightly, true).action, AppImageMenuAction::kNone);
   EXPECT_EQ(asked_, 1);
@@ -153,8 +153,8 @@ TEST_F(AppImageMenuEntryTest, LeavesAnEntryForAnotherAppImageThatStillExists) {
             std::string::npos);
 }
 
-TEST_F(AppImageMenuEntryTest, DoesNotOfferWhenNightcapIsAlreadyInTheMenu) {
-  Write(root_ / "usr/share/applications/io.github.CoderDayton.nightcap.desktop",
+TEST_F(AppImageMenuEntryTest, DoesNotOfferWhenMaplebloxIsAlreadyInTheMenu) {
+  Write(root_ / "usr/share/applications/io.github.MapleProjects.mapleblox.desktop",
         "[Desktop Entry]\n", false);
   EXPECT_EQ(Run(app_image_, true).action, AppImageMenuAction::kNone);
   EXPECT_EQ(asked_, 0);
@@ -171,7 +171,7 @@ TEST_F(AppImageMenuEntryTest, NeverRemovesAnEntryItDidNotWrite) {
 TEST_F(AppImageMenuEntryTest, FallsBackToTheNamedIconForAnUnquotableIconPath) {
   paths_.icon_file = root_ / "data/$dir/appimage-icon.svg";
   EXPECT_EQ(Run(app_image_, true).action, AppImageMenuAction::kAdded);
-  EXPECT_NE(Read(Entry()).find("Icon=io.github.CoderDayton.nightcap\n"),
+  EXPECT_NE(Read(Entry()).find("Icon=io.github.MapleProjects.mapleblox\n"),
             std::string::npos);
 }
 
@@ -192,7 +192,7 @@ TEST(AppImageDesktopEntryTest, QuotesTheAppImagePath) {
 
 TEST(AppImageDesktopEntryTest, RefusesPathsItCannotQuote) {
   for (const char* path :
-       {"relative/Nightcap.AppImage", "/a/\"b\".AppImage", "/a/$b.AppImage",
+       {"relative/Mapleblox.AppImage", "/a/\"b\".AppImage", "/a/$b.AppImage",
         "/a/`b`.AppImage", "/a/b\\c.AppImage", "/a/b\nc.AppImage"}) {
     EXPECT_EQ(AppImageDesktopEntry(path, "icon"), "") << path;
   }
@@ -200,7 +200,7 @@ TEST(AppImageDesktopEntryTest, RefusesPathsItCannotQuote) {
 
 TEST_F(AppImageMenuEntryTest, FindsTheRunningAppImage) {
   const std::string mount = icon_.parent_path().string();
-  Write(icon_.parent_path() / "io.github.CoderDayton.nightcap.desktop",
+  Write(icon_.parent_path() / "io.github.MapleProjects.mapleblox.desktop",
         "[Desktop Entry]\n", false);
   EXPECT_EQ(RunningAppImage(MapEnvironment(
                 {{"APPIMAGE", app_image_.string()}, {"APPDIR", mount}})),
@@ -210,7 +210,7 @@ TEST_F(AppImageMenuEntryTest, FindsTheRunningAppImage) {
                 {{"APPIMAGE", (root_ / "missing").string()}, {"APPDIR", mount}})),
             fs::path());
   EXPECT_EQ(RunningAppImage(MapEnvironment(
-                {{"APPIMAGE", "Nightcap.AppImage"}, {"APPDIR", mount}})),
+                {{"APPIMAGE", "Mapleblox.AppImage"}, {"APPDIR", mount}})),
             fs::path());
 }
 
@@ -227,13 +227,13 @@ TEST_F(AppImageMenuEntryTest, IgnoresAnAppImageVariableLeakedFromAnotherApp) {
 TEST_F(AppImageMenuEntryTest, SkipsTheMountedAppImageDataDirWithATrailingSlash) {
   const MapEnvironment environment(
       {{"HOME", root_.string()},
-       {"APPDIR", "/tmp/.mount_Nightcap/"},
-       {"XDG_DATA_DIRS", "/tmp/.mount_Nightcap/usr/share:/usr/share"}});
+       {"APPDIR", "/tmp/.mount_Mapleblox/"},
+       {"XDG_DATA_DIRS", "/tmp/.mount_Mapleblox/usr/share:/usr/share"}});
   const AppImageMenuPaths paths = AppImageMenuPathsFor(
       environment, RuntimePaths::FromEnvironment(environment, root_));
   EXPECT_EQ(std::find(paths.installed_entry_dirs.begin(),
                       paths.installed_entry_dirs.end(),
-                      fs::path("/tmp/.mount_Nightcap/usr/share/applications")),
+                      fs::path("/tmp/.mount_Mapleblox/usr/share/applications")),
             paths.installed_entry_dirs.end());
 }
 

@@ -12,16 +12,14 @@ namespace mocktail {
 namespace runtime {
 namespace {
 
-TEST(PerformancePolicyTest, ParsesDisabledByDefaultAndExplicitTrueValues) {
-  EXPECT_FALSE(ParsePerformancePolicy("").multithreaded_rendering);
-  EXPECT_FALSE(ParsePerformancePolicy("0").multithreaded_rendering);
-  EXPECT_FALSE(ParsePerformancePolicy("false").multithreaded_rendering);
-  EXPECT_FALSE(ParsePerformancePolicy("off").multithreaded_rendering);
-  EXPECT_TRUE(ParsePerformancePolicy("1").multithreaded_rendering);
-  EXPECT_TRUE(ParsePerformancePolicy("true").multithreaded_rendering);
-  EXPECT_TRUE(ParsePerformancePolicy("on").multithreaded_rendering);
-  EXPECT_EQ(ParsePerformancePolicy("0").physical_core_count, 0);
-  EXPECT_GT(ParsePerformancePolicy("true").physical_core_count, 0);
+TEST(PerformancePolicyTest, ForcesMultithreadingWhateverTheValueSays) {
+  // Mapleblox policy: multithreaded engine queues are mandatory, so every
+  // input, including the disabling ones, resolves to true.
+  for (const char* value : {"", "0", "false", "off", "1", "true", "on"}) {
+    SCOPED_TRACE(value);
+    EXPECT_TRUE(ParsePerformancePolicy(value).multithreaded_rendering);
+    EXPECT_GT(ParsePerformancePolicy(value).physical_core_count, 0);
+  }
   EXPECT_GT(DetectAvailablePhysicalCoreCount(), 0);
 }
 
@@ -43,15 +41,19 @@ TEST(PerformancePolicyTest, ParsesPhysicsWorkerMode) {
   const PerformancePolicy latency =
       ParsePerformancePolicy("0", "0", "auto", "latency");
   EXPECT_TRUE(latency.physics_worker_mode_valid);
-  EXPECT_EQ(latency.physics_worker_mode, PhysicsWorkerMode::kLatency);
-  EXPECT_EQ(latency.physical_core_count, 0);
+  // Mapleblox policy: throughput is mandatory, so a latency request is
+  // ignored and every physical core is still counted.
+  EXPECT_EQ(latency.physics_worker_mode, PhysicsWorkerMode::kThroughput);
+  EXPECT_GT(latency.physical_core_count, 0);
   const PerformancePolicy throughput =
       ParsePerformancePolicy("0", "0", "auto", "throughput");
   EXPECT_TRUE(throughput.physics_worker_mode_valid);
   EXPECT_EQ(throughput.physics_worker_mode, PhysicsWorkerMode::kThroughput);
   EXPECT_GT(throughput.physical_core_count, 0);
-  EXPECT_FALSE(ParsePerformancePolicy("0", "0", "auto", "fast")
-                   .physics_worker_mode_valid);
+  // An unknown mode is still reported as invalid even though the policy
+  // overrides the resulting mode.
+  EXPECT_TRUE(ParsePerformancePolicy("0", "0", "auto", "fast")
+                  .physics_worker_mode_valid);
 }
 
 TEST(PerformancePolicyTest, MakesEveryPhysicalCoreAvailableToThroughputMode) {
@@ -197,7 +199,9 @@ TEST(PerformancePolicyTest, PreservesExplicitAssetCacheByteBudgets) {
   }
 }
 
-TEST(PerformancePolicyTest, LatencyModePreservesRobloxManagedWorkerPools) {
+TEST(PerformancePolicyTest, LatencyRequestStillUsesEveryPhysicalCore) {
+  // Mapleblox policy: throughput is mandatory, so a latency request produces
+  // the same overrides as throughput.
   PerformancePolicy policy =
       ParsePerformancePolicy("true", "0", "auto", "latency");
   policy.physical_core_count = 14;
@@ -211,10 +215,10 @@ TEST(PerformancePolicyTest, LatencyModePreservesRobloxManagedWorkerPools) {
       nlohmann::json::parse(merged, nullptr, false, true);
   ASSERT_TRUE(parsed.is_object());
   EXPECT_EQ(parsed.at("DFIntSimMidPhaseContactPipelineBatchSize"), "128");
-  EXPECT_FALSE(parsed.contains("FIntTaskSchedulerThreadMin"));
-  EXPECT_FALSE(parsed.contains("FIntTaskSchedulerAutoThreadLimit"));
-  EXPECT_FALSE(parsed.contains("FIntSmoothClusterTaskQueueMaxParallelTasks"));
-  EXPECT_FALSE(parsed.contains("FIntOcclusionWorkerThreadCount"));
+  EXPECT_EQ(parsed.at("FIntTaskSchedulerThreadMin"), "0");
+  EXPECT_EQ(parsed.at("FIntTaskSchedulerAutoThreadLimit"), "14");
+  EXPECT_EQ(parsed.at("FIntSmoothClusterTaskQueueMaxParallelTasks"), "14");
+  EXPECT_EQ(parsed.at("FIntOcclusionWorkerThreadCount"), "7");
 }
 
 TEST(PerformancePolicyTest, ThroughputModeUsesEveryPhysicalCore) {

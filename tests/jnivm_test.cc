@@ -1862,7 +1862,7 @@ TEST_F(JniVmTest, NativeGlJavaInterfaceReturnsDeviceStaticParams) {
       env->GetFieldID(params_class, "manufacturer", "Ljava/lang/String;");
   auto value = static_cast<jstring>(env->GetObjectField(params, manufacturer));
   ASSERT_NE(value, nullptr);
-  EXPECT_STREQ(env->GetStringUTFChars(value, nullptr), "Mocktail");
+  EXPECT_STREQ(env->GetStringUTFChars(value, nullptr), "Mapleblox");
 
   jfieldID os_version =
       env->GetFieldID(params_class, "osVersion", "Ljava/lang/String;");
@@ -2751,7 +2751,7 @@ TEST_F(JniVmTest, WebRtcBuildInfoReturnsHeadlessDeviceData) {
   auto model = static_cast<jstring>(
       env->CallStaticObjectMethod(build_info, get_device_model));
   ASSERT_NE(model, nullptr);
-  EXPECT_STREQ(env->GetStringUTFChars(model, nullptr), "Mocktail Headless");
+  EXPECT_STREQ(env->GetStringUTFChars(model, nullptr), "Mapleblox Headless");
 
   jmethodID get_sdk_version =
       env->GetStaticMethodID(build_info, "getSdkVersion", "()I");

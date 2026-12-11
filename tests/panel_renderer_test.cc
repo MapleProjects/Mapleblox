@@ -89,7 +89,9 @@ TEST(PanelRendererTest, FontsFollowWeightFamilyAndScale) {
   EXPECT_EQ(one.height, line);
   EXPECT_GT(one.width, 0);
   ASSERT_TRUE(glyphs->Render("Hello", body, 2, &two));
-  EXPECT_NEAR(two.width, one.width * 2, 3);
+  // SDL_ttf rounds every glyph advance independently, so a five-glyph string
+  // can drift by up to one pixel per glyph when the scale doubles.
+  EXPECT_NEAR(two.width, one.width * 2, 5);
   ASSERT_TRUE(glyphs->Render("Hello", {panel::Family::kDefault, panel::Weight::kBold, 14}, 1,
                              &bold));
   EXPECT_GE(bold.width, one.width);

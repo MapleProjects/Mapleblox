@@ -82,7 +82,7 @@ TEST_F(CustomFontTest, PointsEveryRobloxFontAtThePick) {
 
   const std::filesystem::path fonts = out / "content" / "fonts";
   EXPECT_EQ(Read(fonts / "BuilderSans-Regular.otf"), "comic");
-  EXPECT_EQ(Read(fonts / "NightcapCustomFont.ttf"), "comic");
+  EXPECT_EQ(Read(fonts / "MaplebloxCustomFont.ttf"), "comic");
   EXPECT_FALSE(std::filesystem::exists(fonts / "RobloxEmoji.ttf"));
   EXPECT_FALSE(
       std::filesystem::exists(fonts / "families" / "NotoSansCJKFallback.json"));
@@ -92,7 +92,7 @@ TEST_F(CustomFontTest, PointsEveryRobloxFontAtThePick) {
   ASSERT_EQ(family["faces"].size(), 2U);
   EXPECT_EQ(family["faces"][0]["weight"], 300);
   for (const nlohmann::json& face : family["faces"]) {
-    EXPECT_EQ(face["assetId"], "rbxasset://fonts/NightcapCustomFont.ttf");
+    EXPECT_EQ(face["assetId"], "rbxasset://fonts/MaplebloxCustomFont.ttf");
   }
   EXPECT_EQ(replaced, 2U);
 }
@@ -126,7 +126,7 @@ TEST_F(CustomFontTest, TheOverlayOutlivesThePick) {
       << error;
   std::filesystem::remove(font);
   const std::filesystem::path fonts = out / "content" / "fonts";
-  EXPECT_EQ(Read(fonts / "NightcapCustomFont.ttf"), "comic");
+  EXPECT_EQ(Read(fonts / "MaplebloxCustomFont.ttf"), "comic");
   EXPECT_EQ(Read(fonts / "Arimo-Regular.ttf"), "comic");
 }
 

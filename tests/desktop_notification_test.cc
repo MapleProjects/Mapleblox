@@ -26,7 +26,7 @@ TEST(DesktopNotificationTest, UsesTheNotificationServiceOutsideFlatpak) {
   ASSERT_NE(call.parameters, nullptr);
   EXPECT_STREQ(g_variant_get_type_string(call.parameters), "(susssasa{sv}i)");
   const std::string text = Print(call.parameters);
-  EXPECT_NE(text.find("'Nightcap'"), std::string::npos) << text;
+  EXPECT_NE(text.find("'Mapleblox'"), std::string::npos) << text;
   EXPECT_NE(text.find("'Title'"), std::string::npos) << text;
   EXPECT_NE(text.find("'Body'"), std::string::npos) << text;
   g_variant_unref(call.parameters);
