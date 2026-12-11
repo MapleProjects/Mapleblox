@@ -7682,6 +7682,9 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
                 << audio_shutdown_status.message() << '\n';
       lifecycle_shutdown_completed = false;
     } else {
+      // The overlay thread reads the window's viewport every tick, so it has to
+      // be joined before SDL destroys the window it reads from.
+      server_info.Stop();
       mocktail::window::Shutdown();
     }
   } else {
