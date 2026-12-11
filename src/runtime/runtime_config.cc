@@ -29,16 +29,20 @@ namespace {
 // VK_DRIVER_FILES and VK_ICD_FILENAMES are the Vulkan loader's own overrides,
 // so a pinned list replaces the default manifest directories. That keeps the
 // decision consistent with the loader the runtime will actually use.
-bool HostExposesVulkan() {
+//
+// ANGLE on Vulkan is deliberately not a fallback: it needs the same ICD and
+// loader, so it fails exactly where direct Vulkan fails. OpenGL is the only
+// backend that still works on a host without Vulkan.
+bool HostExposesVulkan(const Environment& environment) {
   constexpr std::string_view kIcdDirectories[] = {
       "/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d",
       "/usr/local/share/vulkan/icd.d"};
   bool has_manifest = false;
-  const char* pinned = std::getenv("VK_DRIVER_FILES");
-  if (pinned == nullptr || pinned[0] == '\0') {
-    pinned = std::getenv("VK_ICD_FILENAMES");
+  std::string pinned = environment.GetOr("VK_DRIVER_FILES", "");
+  if (pinned.empty()) {
+    pinned = environment.GetOr("VK_ICD_FILENAMES", "");
   }
-  if (pinned != nullptr && pinned[0] != '\0') {
+  if (!pinned.empty()) {
     std::string_view list(pinned);
     while (!list.empty() && !has_manifest) {
       const std::size_t separator = list.find(':');
@@ -331,10 +335,10 @@ RuntimeConfig RuntimeConfig::FromEnvironment(const Environment& environment) {
   config.roblox_library_path_ = environment.GetOr(
       "ROBLOX_LIB_PATH", config.roblox_library_path_.string());
   // Mapleblox policy: the graphics backend is not user configurable. The host
-  // itself decides, by exposing a Vulkan ICD manifest plus a loader. Anything
-  // else falls back to the ANGLE legacy path, and no other backend exists.
+  // decides: direct Vulkan when it exposes an ICD manifest plus a loader, and
+  // OpenGL otherwise, so a machine without Vulkan still starts.
   config.graphics_backend_name_ =
-      HostExposesVulkan() ? "direct-vulkan" : "angle-vulkan";
+      HostExposesVulkan(environment) ? "direct-vulkan" : "opengl";
   config.graphics_backend_ =
       ParseGraphicsBackend(config.graphics_backend_name_);
   config.window_.width =

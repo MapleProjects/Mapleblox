@@ -22,9 +22,9 @@ def main():
             ("system", [], real_icd, "direct-vulkan"),
             ("system", ["--graphics", "opengl"], real_icd, "direct-vulkan"),
             ("direct-vulkan", [], real_icd, "direct-vulkan"),
-            ("opengl", [], missing_icd, "angle-vulkan"),
+            ("opengl", [], missing_icd, "opengl"),
             ("direct-vulkan", ["--graphics", "system"], missing_icd,
-             "angle-vulkan"),
+             "opengl"),
         ]):
             case = root / str(index)
             config = case / "config"

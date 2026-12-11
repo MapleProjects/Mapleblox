@@ -3,7 +3,10 @@
 #include "runtime/system_proxy.h"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -31,6 +34,31 @@ class MapEnvironment final : public Environment {
 
  private:
   std::unordered_map<std::string, std::string> values_;
+};
+
+// A Vulkan ICD manifest that exists, so the host probe sees a driver without
+// depending on what the machine running the tests has installed.
+class TemporaryIcd {
+ public:
+  TemporaryIcd() {
+    static int counter = 0;
+    path_ = std::filesystem::temp_directory_path() /
+            ("mapleblox-icd-" + std::to_string(::getpid()) + "-" +
+             std::to_string(counter++) + ".json");
+    std::ofstream out(path_);
+    out << "{\"ICD\":{\"api_version\":\"1.3.0\"}}\n";
+  }
+  ~TemporaryIcd() {
+    std::error_code error;
+    std::filesystem::remove(path_, error);
+  }
+  TemporaryIcd(const TemporaryIcd&) = delete;
+  TemporaryIcd& operator=(const TemporaryIcd&) = delete;
+
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
 };
 
 TEST(RuntimeConfigTest, UsesSupportedDefaults) {
@@ -460,8 +488,38 @@ TEST(RuntimeConfigTest, IgnoresTheConfiguredBackendName) {
 
   EXPECT_NE(config.graphics_backend_name(), "future-backend");
   EXPECT_TRUE(config.graphics_backend() == GraphicsBackend::kVulkan ||
-              config.graphics_backend() == GraphicsBackend::kAngleVulkan)
+              config.graphics_backend() == GraphicsBackend::kSystem)
       << config.graphics_backend_name();
+}
+
+TEST(RuntimeConfigTest, FallsBackToOpenGlWhenTheHostHasNoVulkan) {
+  // A pinned list that does not exist is how the Vulkan loader itself is told
+  // there is no driver, so the probe must agree and pick the only backend that
+  // still works without Vulkan.
+  const MapEnvironment environment(
+      {{"VK_DRIVER_FILES", "/nonexistent/mapleblox-no-icd.json"}});
+  const RuntimeConfig config = RuntimeConfig::FromEnvironment(environment);
+
+  EXPECT_EQ(config.graphics_backend_name(), "opengl");
+  EXPECT_EQ(config.graphics_backend(), GraphicsBackend::kSystem);
+}
+
+TEST(RuntimeConfigTest, UsesDirectVulkanWhenTheHostExposesAnIcd) {
+  TemporaryIcd icd;
+  const MapEnvironment environment({{"VK_DRIVER_FILES", icd.path().string()}});
+  const RuntimeConfig config = RuntimeConfig::FromEnvironment(environment);
+
+  EXPECT_EQ(config.graphics_backend_name(), "direct-vulkan");
+  EXPECT_EQ(config.graphics_backend(), GraphicsBackend::kVulkan);
+}
+
+TEST(RuntimeConfigTest, ReadsTheLegacyIcdVariableToo) {
+  TemporaryIcd icd;
+  const MapEnvironment environment(
+      {{"VK_ICD_FILENAMES", icd.path().string()}});
+  const RuntimeConfig config = RuntimeConfig::FromEnvironment(environment);
+
+  EXPECT_EQ(config.graphics_backend_name(), "direct-vulkan");
 }
 
 TEST(RuntimeConfigTest, RejectsEveryUnsafeDetachedThreadOverride) {
