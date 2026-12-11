@@ -1,7 +1,9 @@
 #ifndef MOCKTAIL_SERVICES_AUTH_SERVICE_H_
 #define MOCKTAIL_SERVICES_AUTH_SERVICE_H_
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -45,9 +47,25 @@ struct AuthSession {
   std::string error;
 };
 
+// Transport-level failures (DNS, TLS handshake reset, connection reset,
+// timeout) are transient on real networks, so the authenticated-user preflight
+// is retried with exponential backoff. HTTP status codes are definitive
+// answers from the service and are never retried.
+struct AuthRetryPolicy {
+  // Total attempts, including the first one. Values below 1 are clamped to 1.
+  int maximum_attempts = 3;
+  std::chrono::milliseconds initial_backoff{300};
+  std::chrono::milliseconds maximum_backoff{2000};
+};
+
 class AuthService {
  public:
-  explicit AuthService(HttpClient& http_client) : http_client_(http_client) {}
+  // Injected so tests can observe backoff without sleeping.
+  using Sleeper = std::function<void(std::chrono::milliseconds)>;
+
+  explicit AuthService(HttpClient& http_client,
+                       AuthRetryPolicy retry_policy = AuthRetryPolicy(),
+                       Sleeper sleeper = Sleeper());
 
   // Resolves the current Roblox account from .ROBLOSECURITY. A missing cookie
   // becomes a guest session only when allow_guest is explicitly true.
@@ -68,7 +86,12 @@ class AuthService {
                                           std::string* redacted_header);
 
  private:
+  // Retries only transport failures; returns the last response either way.
+  HttpResponse FetchAuthenticatedUser(const HttpRequest& request);
+
   HttpClient& http_client_;
+  AuthRetryPolicy retry_policy_;
+  Sleeper sleeper_;
 };
 
 }  // namespace services

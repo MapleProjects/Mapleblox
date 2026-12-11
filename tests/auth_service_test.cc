@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -14,14 +15,32 @@ namespace {
 class FakeHttpClient final : public HttpClient {
  public:
   HttpResponse response;
+  // When non-empty, each Get() consumes the next entry before falling back to
+  // `response`. Lets a test script a transient failure followed by success.
+  std::vector<HttpResponse> responses;
   HttpRequest last_request;
   int requests = 0;
 
   HttpResponse Get(const HttpRequest& request) override {
     ++requests;
     last_request = request;
+    if (!responses.empty()) {
+      HttpResponse next = responses.front();
+      responses.erase(responses.begin());
+      return next;
+    }
     return response;
   }
+};
+
+// Records requested backoff delays without sleeping, so retry tests stay fast.
+class RecordingSleeper {
+ public:
+  AuthService::Sleeper AsSleeper() {
+    return [this](std::chrono::milliseconds delay) { delays.push_back(delay); };
+  }
+
+  std::vector<std::chrono::milliseconds> delays;
 };
 
 constexpr char kTestCookieValue[] = "_|test-security-token";
@@ -210,7 +229,8 @@ TEST(AuthServiceTest, RejectsNonPositiveFractionalAndOverflowingUserIds) {
 
 TEST(AuthServiceTest, MapsRejectedAndUnavailableStatuses) {
   FakeHttpClient http;
-  AuthService auth(http);
+  RecordingSleeper sleeper;
+  AuthService auth(http, AuthRetryPolicy(), sleeper.AsSleeper());
 
   for (const long status : {401L, 403L}) {
     SCOPED_TRACE(status);
@@ -230,11 +250,84 @@ TEST(AuthServiceTest, MapsRejectedAndUnavailableStatuses) {
     EXPECT_EQ(session.error, "unexpected authentication HTTP status");
   }
 
+  http.requests = 0;
   http.response = {false, 0, "", "network unavailable"};
   const AuthSession unavailable = auth.ResolveSession(kTestCookieHeader);
   EXPECT_EQ(unavailable.status, AuthSessionStatus::kUnavailable);
   EXPECT_EQ(unavailable.http_status, 0);
   EXPECT_EQ(unavailable.error, "authentication service unavailable");
+  // A transport failure is retried up to the policy limit.
+  EXPECT_EQ(http.requests, 3);
+  EXPECT_EQ(sleeper.delays.size(), 2u);
+}
+
+TEST(AuthServiceTest, RetriesTransientTransportFailureThenSucceeds) {
+  FakeHttpClient http;
+  RecordingSleeper sleeper;
+  AuthService auth(http, AuthRetryPolicy(), sleeper.AsSleeper());
+  http.responses = {
+      {false, 0, "", "Recv failure: Connection reset by peer"},
+      {true, 200, kValidIdentityJson, {}},
+  };
+
+  const AuthSession session = auth.ResolveSession(kTestCookieHeader);
+
+  EXPECT_EQ(session.status, AuthSessionStatus::kAuthenticated);
+  EXPECT_EQ(session.identity.user_id, 123456789);
+  EXPECT_EQ(session.identity.username, "TestUser");
+  EXPECT_EQ(http.requests, 2);
+  ASSERT_EQ(sleeper.delays.size(), 1u);
+  EXPECT_EQ(sleeper.delays[0], std::chrono::milliseconds(300));
+}
+
+TEST(AuthServiceTest, DoesNotRetryDefinitiveHttpStatuses) {
+  FakeHttpClient http;
+  RecordingSleeper sleeper;
+  AuthService auth(http, AuthRetryPolicy(), sleeper.AsSleeper());
+
+  for (const long status : {401L, 403L, 500L, 503L}) {
+    SCOPED_TRACE(status);
+    http.requests = 0;
+    sleeper.delays.clear();
+    http.response = {true, status, "", {}};
+    (void)auth.ResolveSession(kTestCookieHeader);
+    EXPECT_EQ(http.requests, 1);
+    EXPECT_TRUE(sleeper.delays.empty());
+  }
+}
+
+TEST(AuthServiceTest, BackoffGrowsExponentiallyAndIsCapped) {
+  FakeHttpClient http;
+  RecordingSleeper sleeper;
+  AuthRetryPolicy policy;
+  policy.maximum_attempts = 5;
+  policy.initial_backoff = std::chrono::milliseconds(300);
+  policy.maximum_backoff = std::chrono::milliseconds(500);
+  AuthService auth(http, policy, sleeper.AsSleeper());
+  http.response = {false, 0, "", "timeout"};
+
+  (void)auth.ResolveSession(kTestCookieHeader);
+
+  EXPECT_EQ(http.requests, 5);
+  const std::vector<std::chrono::milliseconds> expected = {
+      std::chrono::milliseconds(300), std::chrono::milliseconds(500),
+      std::chrono::milliseconds(500), std::chrono::milliseconds(500)};
+  EXPECT_EQ(sleeper.delays, expected);
+}
+
+TEST(AuthServiceTest, ClampsDegenerateRetryPolicyToSingleAttempt) {
+  FakeHttpClient http;
+  RecordingSleeper sleeper;
+  AuthRetryPolicy policy;
+  policy.maximum_attempts = 0;
+  AuthService auth(http, policy, sleeper.AsSleeper());
+  http.response = {false, 0, "", "timeout"};
+
+  const AuthSession session = auth.ResolveSession(kTestCookieHeader);
+
+  EXPECT_EQ(session.status, AuthSessionStatus::kUnavailable);
+  EXPECT_EQ(http.requests, 1);
+  EXPECT_TRUE(sleeper.delays.empty());
 }
 
 TEST(AuthServiceTest, MissingCookieRequiresExplicitGuestPolicy) {
@@ -282,7 +375,8 @@ TEST(AuthServiceTest, NeverCopiesCredentialsIntoErrors) {
   FakeHttpClient http;
   const std::string credential = "distinct-secret-credential";
   http.response = {false, 0, "", "failed request with " + credential};
-  AuthService auth(http);
+  RecordingSleeper sleeper;
+  AuthService auth(http, AuthRetryPolicy(), sleeper.AsSleeper());
 
   const AuthSession session =
       auth.ResolveSession(".ROBLOSECURITY=" + credential);

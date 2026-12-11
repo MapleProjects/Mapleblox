@@ -1,12 +1,16 @@
 #include "services/auth_service.h"
 
 #define JSON_NOEXCEPTION 1
+#include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 
 namespace mocktail {
 namespace services {
@@ -15,6 +19,10 @@ namespace {
 constexpr std::string_view kCookieName = ".ROBLOSECURITY";
 constexpr std::string_view kAuthenticatedUserUrl =
     "https://users.roblox.com/v1/users/authenticated";
+
+void DefaultSleep(std::chrono::milliseconds delay) {
+  std::this_thread::sleep_for(delay);
+}
 
 bool IsCookieDelimiter(char ch) {
   return ch == ';' || ch == '\r' || ch == '\n' || ch == '\t';
@@ -217,6 +225,33 @@ bool AuthService::RedactRejectedRoblosecurity(std::string_view cookie_header,
   return redacted;
 }
 
+AuthService::AuthService(HttpClient& http_client,
+                         AuthRetryPolicy retry_policy, Sleeper sleeper)
+    : http_client_(http_client),
+      retry_policy_(retry_policy),
+      sleeper_(std::move(sleeper)) {
+  if (retry_policy_.maximum_attempts < 1) retry_policy_.maximum_attempts = 1;
+  if (retry_policy_.initial_backoff < std::chrono::milliseconds::zero())
+    retry_policy_.initial_backoff = std::chrono::milliseconds::zero();
+  if (retry_policy_.maximum_backoff < retry_policy_.initial_backoff)
+    retry_policy_.maximum_backoff = retry_policy_.initial_backoff;
+  if (!sleeper_) sleeper_ = DefaultSleep;
+}
+
+HttpResponse AuthService::FetchAuthenticatedUser(const HttpRequest& request) {
+  HttpResponse response = http_client_.Get(request);
+  std::chrono::milliseconds backoff = retry_policy_.initial_backoff;
+  for (int attempt = 1; attempt < retry_policy_.maximum_attempts; ++attempt) {
+    // An HTTP status is a definitive answer from the service: retrying it would
+    // only repeat a rejected credential or a real server error.
+    if (response.transport_ok) break;
+    sleeper_(backoff);
+    response = http_client_.Get(request);
+    backoff = std::min(backoff * 2, retry_policy_.maximum_backoff);
+  }
+  return response;
+}
+
 AuthSession AuthService::ResolveSession(std::string_view cookie_header,
                                         bool allow_guest) {
   AuthSession session;
@@ -246,7 +281,7 @@ AuthSession AuthService::ResolveSession(std::string_view cookie_header,
   request.headers.push_back("Accept: application/json");
   request.headers.push_back("Cookie: .ROBLOSECURITY=" +
                             std::string(cookie.value));
-  HttpResponse response = http_client_.Get(request);
+  HttpResponse response = FetchAuthenticatedUser(request);
   session.http_status = response.status_code;
   if (!response.transport_ok) {
     session.status = AuthSessionStatus::kUnavailable;

@@ -892,7 +892,9 @@ TEST(AuthRuntimeCompositionTest, UnavailableAuthFailsClosedAndRedactsErrors) {
   environment.Set("MOCKTAIL_ROBLOX_COOKIES", kCredential);
   FakeHttpClient http;
   http.response = {false, 0, {}, std::string("request exposed ") + kCredential};
-  services::AuthService auth_service(http);
+  services::AuthService auth_service(
+      http, services::AuthRetryPolicy(),
+      [](std::chrono::milliseconds) {});
 
   const AuthRuntimeComposition composition = ComposeTestAuthRuntime(
       environment, PathsFor(environment, directory), auth_service);
