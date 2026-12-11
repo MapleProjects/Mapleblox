@@ -548,7 +548,12 @@ TEST(RuntimeConfigEditorTest, EditsToTheFirstRunFileLoadWithTheNewValues) {
   const RuntimeConfigLoadResult loaded = Load(text);
   ASSERT_TRUE(loaded) << loaded.error;
   const RuntimeConfig& config = loaded.config;
-  EXPECT_EQ(config.graphics_backend_name(), "opengl");
+  // Mapleblox policy: the host decides the backend, so the edited value is
+  // parsed but never applied.
+  EXPECT_NE(config.graphics_backend_name(), "opengl");
+  EXPECT_TRUE(config.graphics_backend() == GraphicsBackend::kVulkan ||
+              config.graphics_backend() == GraphicsBackend::kAngleVulkan)
+      << config.graphics_backend_name();
   EXPECT_EQ(config.vsync_mode(), "on");
   EXPECT_TRUE(config.input_capabilities().raw_mouse);
   EXPECT_FALSE(config.fleasion_enabled());

@@ -216,23 +216,21 @@ int RunGraphicsPolicyProbe(const char* backend) {
   const bool open_gl = backend != nullptr && std::string(backend) == "opengl";
   const char* resolved = getenv("MOCKTAIL_GRAPHICS_BACKEND");
   const char* preload = getenv("MOCKTAIL_PRELOAD_VULKAN_SHIM");
+  // Mapleblox policy: the host decides the backend, so a requested opengl is
+  // ignored and the resolved value is always one of the two Vulkan paths.
   if (resolved == nullptr || preload == nullptr ||
-      std::string(resolved) != (open_gl ? "opengl" : "direct-vulkan") ||
-      std::string(preload) != (open_gl ? "0" : "1")) {
+      (std::string(resolved) != "direct-vulkan" &&
+       std::string(resolved) != "angle-vulkan") ||
+      std::string(preload) !=
+          (std::string(resolved) == "direct-vulkan" ? "1" : "0")) {
     return 23;
   }
   if (open_gl) {
+    // The OpenGL-only switches must never be armed by a rejected request.
     const char* disable_angle =
         getenv("MOCKTAIL_DISABLE_AUTO_ANGLE_FALLBACK");
     const char* software = getenv("MOCKTAIL_SOFTWARE_WINDOW_FALLBACK");
-    return disable_angle != nullptr && software != nullptr &&
-                   std::string(disable_angle) == "1" &&
-                   std::string(software) == "0" &&
-                   getenv("MOCKTAIL_CLIENT_SETTINGS_OVERRIDES_JSON") == nullptr &&
-                   getenv("ANV_SYS_MEM_LIMIT") == nullptr &&
-                   getenv("MESA_VK_ENABLE_SUBMIT_THREAD") == nullptr
-               ? 0
-               : 24;
+    return disable_angle == nullptr && software == nullptr ? 0 : 24;
   }
   const char* overrides = getenv("MOCKTAIL_CLIENT_SETTINGS_OVERRIDES_JSON");
   const char* anv_memory_limit = getenv("ANV_SYS_MEM_LIMIT");
@@ -286,7 +284,7 @@ TEST(GraphicsLaunchPolicyTest, DefaultsToDirectVulkanAfterConfigResolution) {
   ExpectGraphicsPolicyProbe(nullptr);
 }
 
-TEST(GraphicsLaunchPolicyTest, MakesOpenGlStrictAndVulkanIndependent) {
+TEST(GraphicsLaunchPolicyTest, IgnoresAnOpenGlBackendRequest) {
   ExpectGraphicsPolicyProbe("opengl");
 }
 
@@ -390,11 +388,19 @@ TEST(GraphicsLaunchPolicyTest, UserPinnedDriversAreNotFiltered) {
   const pid_t child = fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
+    // The host probe honours VK_DRIVER_FILES, so pin a manifest that really
+    // exists. That keeps the resolved backend deterministic on any machine.
+    char directory[] = "/tmp/mocktail-pinned-XXXXXX";
+    if (mkdtemp(directory) == nullptr) std::_Exit(50);
+    const std::string manifest = std::string(directory) + "/pinned_icd.json";
+    {
+      std::ofstream out(manifest);
+      out << "{\"ICD\":{\"api_version\":\"1.3.0\"}}\n";
+    }
     if (!ClearGraphicsEnvironment() ||
         unsetenv("VK_LOADER_DRIVERS_DISABLE") != 0 ||
         setenv("MOCKTAIL_GRAPHICS_BACKEND", "direct-vulkan", 1) != 0 ||
-        setenv("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/lvp_icd.json", 1) !=
-            0) {
+        setenv("VK_DRIVER_FILES", manifest.c_str(), 1) != 0) {
       std::_Exit(50);
     }
     const ProcessEnvironment environment;

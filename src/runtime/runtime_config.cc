@@ -25,25 +25,50 @@ namespace {
 // Mapleblox: a Vulkan driver on the host is an ICD manifest plus a loader that
 // can open it. The check runs before anything else touches the GPU, so the
 // backend decision never depends on the configuration file or the command line.
+//
+// VK_DRIVER_FILES and VK_ICD_FILENAMES are the Vulkan loader's own overrides,
+// so a pinned list replaces the default manifest directories. That keeps the
+// decision consistent with the loader the runtime will actually use.
 bool HostExposesVulkan() {
   constexpr std::string_view kIcdDirectories[] = {
       "/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d",
       "/usr/local/share/vulkan/icd.d"};
   bool has_manifest = false;
-  for (const std::string_view directory : kIcdDirectories) {
-    std::error_code error;
-    std::filesystem::directory_iterator it(std::filesystem::path(directory),
-                                           error);
-    const std::filesystem::directory_iterator end;
-    while (!error && it != end) {
-      if (it->path().extension() == ".json") {
-        has_manifest = true;
+  const char* pinned = std::getenv("VK_DRIVER_FILES");
+  if (pinned == nullptr || pinned[0] == '\0') {
+    pinned = std::getenv("VK_ICD_FILENAMES");
+  }
+  if (pinned != nullptr && pinned[0] != '\0') {
+    std::string_view list(pinned);
+    while (!list.empty() && !has_manifest) {
+      const std::size_t separator = list.find(':');
+      const std::string_view entry = list.substr(0, separator);
+      if (!entry.empty()) {
+        std::error_code error;
+        has_manifest = std::filesystem::is_regular_file(
+            std::filesystem::path(entry), error);
+      }
+      if (separator == std::string_view::npos) {
         break;
       }
-      it.increment(error);
+      list.remove_prefix(separator + 1);
     }
-    if (has_manifest) {
-      break;
+  } else {
+    for (const std::string_view directory : kIcdDirectories) {
+      std::error_code error;
+      std::filesystem::directory_iterator it(std::filesystem::path(directory),
+                                             error);
+      const std::filesystem::directory_iterator end;
+      while (!error && it != end) {
+        if (it->path().extension() == ".json") {
+          has_manifest = true;
+          break;
+        }
+        it.increment(error);
+      }
+      if (has_manifest) {
+        break;
+      }
     }
   }
   if (!has_manifest) {

@@ -121,7 +121,8 @@ TEST(RuntimeConfigBootstrapTest, CreatesCompletePrivateFirstRunFile) {
   EXPECT_EQ(loaded.config.frame_rate().mode, FrameRateLimitMode::kUnmanaged);
   EXPECT_EQ(loaded.config.vsync_mode(), "auto");
   EXPECT_EQ(loaded.config.present_mode(), "auto");
-  EXPECT_FALSE(loaded.config.performance().multithreaded_rendering);
+  // Mapleblox policy: multithreaded engine queues are mandatory.
+  EXPECT_TRUE(loaded.config.performance().multithreaded_rendering);
   EXPECT_EQ(loaded.config.performance().memory_limit_mb, 0U);
   EXPECT_EQ(loaded.config.performance().game_mode, GameModePolicy::kAuto);
   EXPECT_EQ(loaded.config.performance().physics_worker_mode,
@@ -164,7 +165,7 @@ TEST(RuntimeConfigBootstrapTest,
            "serial.\n  multithreaded_rendering: false",
            "# sizes and coalesces midphase work. Supported: auto, latency, "
            "throughput.\n  physics_worker_mode: throughput",
-           "# Integer MiB (default: 0): hard RAM cap for the Mocktail process "
+           "# Integer MiB (default: 0): hard RAM cap for the Mapleblox process "
            "tree.\n  # 0 disables the cap.",
            "# String (default: auto): request Feral GameMode when its host "
            "daemon and\n  # client library are available. Supported values: "
@@ -173,7 +174,7 @@ TEST(RuntimeConfigBootstrapTest,
            "startup.\n  output_device: default",
            "# between boots; prefer the exact device name when it is unique.\n"
            "  input_device: default",
-           "# Boolean (default: true): publish Nightcap activity to Discord "
+           "# Boolean (default: true): publish Mapleblox activity to Discord "
            "Desktop.\n    # This never signs in to Discord and never reads an "
            "account token.\n    enabled: true",
            "# Boolean (default: true): show the current Roblox experience "
@@ -644,8 +645,9 @@ updates:
   EXPECT_EQ(loaded.config.present_mode(), "mailbox");
   EXPECT_EQ(loaded.config.theme_mode(), "dark");
   EXPECT_TRUE(loaded.config.performance().multithreaded_rendering);
+  // Mapleblox policy: throughput physics is mandatory, latency is ignored.
   EXPECT_EQ(loaded.config.performance().physics_worker_mode,
-            PhysicsWorkerMode::kLatency);
+            PhysicsWorkerMode::kThroughput);
   EXPECT_GT(loaded.config.performance().physical_core_count, 0);
   EXPECT_EQ(loaded.config.performance().memory_limit_mb, 6144U);
   EXPECT_EQ(loaded.config.performance().game_mode, GameModePolicy::kOff);
@@ -804,9 +806,11 @@ network:
   EXPECT_EQ(loaded.config.frame_rate().fixed_fps, 144);
   EXPECT_EQ(loaded.config.vsync_mode(), "off");
   EXPECT_EQ(loaded.config.present_mode(), "immediate");
-  EXPECT_FALSE(loaded.config.performance().multithreaded_rendering);
+  // Mapleblox policy: multithreaded queues and throughput physics are
+  // mandatory, so the environment cannot turn them off.
+  EXPECT_TRUE(loaded.config.performance().multithreaded_rendering);
   EXPECT_EQ(loaded.config.performance().physics_worker_mode,
-            PhysicsWorkerMode::kAuto);
+            PhysicsWorkerMode::kThroughput);
   EXPECT_EQ(loaded.config.performance().memory_limit_mb, 8192U);
   EXPECT_EQ(loaded.config.performance().game_mode, GameModePolicy::kOff);
   EXPECT_EQ(loaded.config.audio_output_device(), "Environment Headset");
@@ -971,10 +975,12 @@ TEST(RuntimeConfigFileTest, ExportsMultithreadedRenderingPolicy) {
   ASSERT_NE(getenv("MOCKTAIL_MULTITHREADED_RENDERING"), nullptr);
   EXPECT_STREQ(getenv("MOCKTAIL_MULTITHREADED_RENDERING"), "1");
 
-  const RuntimeConfig disabled =
+  // Mapleblox policy: the default is already multithreaded, so an empty
+  // environment still exports 1.
+  const RuntimeConfig default_config =
       RuntimeConfig::FromEnvironment(MapEnvironment());
-  ASSERT_TRUE(ExportRuntimeConfigEnvironment(disabled, &error)) << error;
-  EXPECT_STREQ(getenv("MOCKTAIL_MULTITHREADED_RENDERING"), "0");
+  ASSERT_TRUE(ExportRuntimeConfigEnvironment(default_config, &error)) << error;
+  EXPECT_STREQ(getenv("MOCKTAIL_MULTITHREADED_RENDERING"), "1");
   unsetenv("MOCKTAIL_MULTITHREADED_RENDERING");
 }
 
@@ -997,11 +1003,13 @@ TEST(RuntimeConfigFileTest, ExportsHighDpiWindowPolicy) {
 TEST(RuntimeConfigFileTest, ExportsPhysicsWorkerMode) {
   unsetenv("MOCKTAIL_PHYSICS_WORKER_MODE");
   std::string error;
+  // Mapleblox policy: throughput is mandatory, so a latency request is
+  // ignored and the exported value stays throughput.
   const RuntimeConfig latency = RuntimeConfig::FromEnvironment(
       MapEnvironment({{"MOCKTAIL_PHYSICS_WORKER_MODE", "latency"}}));
   ASSERT_TRUE(ExportRuntimeConfigEnvironment(latency, &error)) << error;
   ASSERT_NE(getenv("MOCKTAIL_PHYSICS_WORKER_MODE"), nullptr);
-  EXPECT_STREQ(getenv("MOCKTAIL_PHYSICS_WORKER_MODE"), "latency");
+  EXPECT_STREQ(getenv("MOCKTAIL_PHYSICS_WORKER_MODE"), "throughput");
 
   const RuntimeConfig default_config =
       RuntimeConfig::FromEnvironment(MapEnvironment());
@@ -1412,17 +1420,20 @@ TEST(RuntimeConfigFileTest, AcceptsProductionDirectVulkanBackendName) {
   EXPECT_EQ(loaded.config.graphics_backend(), GraphicsBackend::kVulkan);
 }
 
-TEST(RuntimeConfigFileTest, AcceptsStrictOpenGlBackendName) {
+TEST(RuntimeConfigFileTest, IgnoresTheOpenGlBackendNameFromTheEnvironment) {
   MapEnvironment environment({{"MOCKTAIL_GRAPHICS_BACKEND", "opengl"}});
   const RuntimeConfigLoadResult loaded =
       LoadRuntimeConfig(environment, "/does/not/exist/opengl.yaml");
 
   ASSERT_TRUE(loaded) << loaded.error;
-  EXPECT_EQ(loaded.config.graphics_backend(), GraphicsBackend::kSystem);
-  EXPECT_EQ(loaded.config.graphics_backend_name(), "opengl");
+  // Mapleblox policy: the host decides the backend, never the environment.
+  EXPECT_NE(loaded.config.graphics_backend_name(), "opengl");
+  EXPECT_TRUE(loaded.config.graphics_backend() == GraphicsBackend::kVulkan ||
+              loaded.config.graphics_backend() == GraphicsBackend::kAngleVulkan)
+      << loaded.config.graphics_backend_name();
 }
 
-TEST(RuntimeConfigFileTest, LoadsStrictOpenGlFromYamlWithoutEnvironment) {
+TEST(RuntimeConfigFileTest, IgnoresTheOpenGlBackendNameFromYaml) {
   TemporaryDirectory temporary;
   const std::filesystem::path file = temporary.Write(R"yaml(
 version: 1
@@ -1433,8 +1444,11 @@ graphics:
   const RuntimeConfigLoadResult loaded =
       LoadRuntimeConfig(MapEnvironment(), file);
   ASSERT_TRUE(loaded) << loaded.error;
-  EXPECT_EQ(loaded.config.graphics_backend(), GraphicsBackend::kSystem);
-  EXPECT_EQ(loaded.config.graphics_backend_name(), "opengl");
+  // Mapleblox policy: the host decides the backend, never the config file.
+  EXPECT_NE(loaded.config.graphics_backend_name(), "opengl");
+  EXPECT_TRUE(loaded.config.graphics_backend() == GraphicsBackend::kVulkan ||
+              loaded.config.graphics_backend() == GraphicsBackend::kAngleVulkan)
+      << loaded.config.graphics_backend_name();
 }
 
 TEST(RuntimeConfigFileTest, RejectsInvalidKnownSettings) {

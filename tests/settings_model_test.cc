@@ -428,7 +428,14 @@ TEST_F(SettingsModelTest, SavedValuesReachTheLoadedConfig) {
   ASSERT_TRUE(loaded) << loaded.error;
   EXPECT_EQ(loaded.config.audio_output_device(), "USB Headset");
   EXPECT_EQ(loaded.config.discord_rpc().join_button_label, "Hop in");
-  EXPECT_EQ(loaded.config.graphics_backend_name(), "opengl");
+  // Mapleblox policy: the host decides the backend, so the saved value is
+  // stored but never applied.
+  EXPECT_NE(loaded.config.graphics_backend_name(), "opengl");
+  EXPECT_TRUE(loaded.config.graphics_backend() ==
+                  runtime::GraphicsBackend::kVulkan ||
+              loaded.config.graphics_backend() ==
+                  runtime::GraphicsBackend::kAngleVulkan)
+      << loaded.config.graphics_backend_name();
   EXPECT_EQ(loaded.config.vsync_mode(), "on");
   EXPECT_TRUE(loaded.config.window().high_dpi);
   EXPECT_TRUE(loaded.config.input_capabilities().raw_mouse);

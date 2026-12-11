@@ -59,7 +59,8 @@ TEST(RuntimeConfigTest, UsesSupportedDefaults) {
   EXPECT_EQ(config.frame_rate().mode, FrameRateLimitMode::kUnmanaged);
   EXPECT_TRUE(config.texture_compression());
   EXPECT_TRUE(config.smooth_texture_loading());
-  EXPECT_FALSE(config.performance().multithreaded_rendering);
+  // Mapleblox policy: multithreaded engine queues are mandatory.
+  EXPECT_TRUE(config.performance().multithreaded_rendering);
   EXPECT_GT(config.performance().physical_core_count, 0);
   EXPECT_EQ(config.performance().memory_limit_mb, 0U);
   EXPECT_TRUE(config.performance().memory_limit_valid);
@@ -158,8 +159,9 @@ TEST(RuntimeConfigTest, ReadsTypedRuntimeValues) {
   EXPECT_TRUE(config.performance().memory_limit_enabled());
   EXPECT_EQ(config.performance().game_mode, GameModePolicy::kOff);
   EXPECT_TRUE(config.performance().game_mode_valid);
+  // Mapleblox policy: throughput physics is mandatory, latency is ignored.
   EXPECT_EQ(config.performance().physics_worker_mode,
-            PhysicsWorkerMode::kLatency);
+            PhysicsWorkerMode::kThroughput);
   EXPECT_EQ(config.audio_output_device(), "USB Headset");
   EXPECT_TRUE(config.audio_output_device_valid());
   EXPECT_EQ(config.audio_input_device(), "id:42");
@@ -449,13 +451,17 @@ TEST(RuntimeConfigTest, ValidatesAudioInputDeviceAndMicrophonePolicy) {
   EXPECT_FALSE(control.audio_input_device_valid());
 }
 
-TEST(RuntimeConfigTest, PreservesUnknownBackendName) {
+TEST(RuntimeConfigTest, IgnoresTheConfiguredBackendName) {
+  // Mapleblox policy: the host decides the backend from its Vulkan ICD
+  // manifest plus loader, so the environment cannot select one.
   const MapEnvironment environment(
       {{"MOCKTAIL_GRAPHICS_BACKEND", "future-backend"}});
   const RuntimeConfig config = RuntimeConfig::FromEnvironment(environment);
 
-  EXPECT_EQ(config.graphics_backend(), GraphicsBackend::kUnknown);
-  EXPECT_EQ(config.graphics_backend_name(), "future-backend");
+  EXPECT_NE(config.graphics_backend_name(), "future-backend");
+  EXPECT_TRUE(config.graphics_backend() == GraphicsBackend::kVulkan ||
+              config.graphics_backend() == GraphicsBackend::kAngleVulkan)
+      << config.graphics_backend_name();
 }
 
 TEST(RuntimeConfigTest, RejectsEveryUnsafeDetachedThreadOverride) {
