@@ -1,23 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#8e74e8"/>
-      <stop offset="55%" stop-color="#6c4fd1"/>
-      <stop offset="100%" stop-color="#2f2a6b"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0%" stop-color="#6f74e8"/>
+      <stop offset="45%" stop-color="#4b4acf"/>
+      <stop offset="100%" stop-color="#2a2a86"/>
     </linearGradient>
     <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
-      <stop offset="60%" stop-color="#ffffff" stop-opacity="0.04"/>
-      <stop offset="100%" stop-color="#000000" stop-opacity="0.18"/>
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.26"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.20"/>
     </linearGradient>
+    <mask id="hollow">
+      <rect width="256" height="256" fill="#ffffff"/>
+      <rect x="98" y="98" width="60" height="60" transform="rotate(15 128 128)" fill="#000000"/>
+    </mask>
   </defs>
   <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
   <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#gloss)"/>
-  <g fill="none" stroke="#ffffff" stroke-linecap="round" stroke-width="10" opacity="0.85">
-    <path d="M56 92h34"/>
-    <path d="M56 128h34"/>
-    <path d="M56 164h34"/>
-  </g>
-  <path d="M118 78l74 50-74 50z" fill="#ffffff"/>
-  <path d="M118 78l74 50-74 50z" fill="none" stroke="#2f2a6b" stroke-opacity="0.25" stroke-width="4"/>
+  <rect x="62" y="62" width="132" height="132" transform="rotate(15 128 128)"
+        fill="#ffffff" mask="url(#hollow)"/>
 </svg>

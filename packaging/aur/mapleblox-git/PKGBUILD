@@ -117,4 +117,12 @@ EOF
 
   install -Dm644 mapleblox/packaging/mapleblox.svg \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/mapleblox.svg"
+
+  # Raster sizes too: some launchers and docks ignore the scalable entry.
+  local size
+  for size in 16 22 24 32 36 48 64 72 96 128 192 256 512; do
+    install -Dm644 \
+      "mapleblox/packaging/icons/hicolor/${size}x${size}/apps/mapleblox.png" \
+      "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/mapleblox.png"
+  done
 }
