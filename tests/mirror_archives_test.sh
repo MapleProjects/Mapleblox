@@ -4,6 +4,9 @@
 
 set -Eeuo pipefail
 umask 077
+# readelf and friends print translated labels under a non-English locale, which
+# would make the Build ID extraction below silently empty.
+export LC_ALL=C
 
 SCRIPT="${1:?add_mirror_archives.sh is required}"
 TEMP="$(mktemp -d)"

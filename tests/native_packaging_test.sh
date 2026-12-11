@@ -105,7 +105,9 @@ grep -Fq 'pkgbase = nightcap-git' "${AUR_SRCINFO}" ||
   Fail 'AUR package has no generated .SRCINFO metadata'
 grep -Fq 'git describe' "${AUR_PKGBUILD}" ||
   Fail 'AUR VCS package does not version from the release tag'
-grep -Fq 'git describe' "${AUR_WORKFLOW}" ||
+# The workflow resolves the newest merged v* tag instead of git describe, so a
+# merge commit cannot push the published version past the tag it came from.
+grep -Fq "git tag --list 'v[0-9]*'" "${AUR_WORKFLOW}" ||
   Fail 'AUR workflow does not version from the release tag'
 GATE_SCRIPT="$(realpath -- "${ROOT}/scripts/check_release_tag.sh")"
 readonly GATE_SCRIPT
@@ -116,13 +118,23 @@ for pkgbuild in "${PKGBUILD}" "${AUR_STABLE_PKGBUILD}" "${AUR_BIN_PKGBUILD}"; do
     Fail "package version does not match the release being prepared: ${pkgbuild}"
 done
 
-# aur.yml only checks the nightcap-git recipe. Publishing is aur-publish.yml.
+# aur.yml publishes mapleblox-git on its own. The fork's tag and release events
+# do not reach it reliably, so a schedule compares the newest v* tag with the
+# AUR pkgver and pushes only when they differ.
+for expected in \
+    'mapleblox-git' \
+    'makepkg --printsrcinfo' \
+    'secrets.AUR_SSH_KEY' \
+    'ssh://aur@aur.archlinux.org/mapleblox-git.git' \
+    'git push origin master'; do
+  grep -Fq -- "${expected}" "${AUR_WORKFLOW}" ||
+    Fail "AUR workflow is missing: ${expected}"
+ done
 for unexpected in \
-    'aur.archlinux.org' \
-    'AUR_SSH_PRIVATE_KEY' \
-    'push origin'; do
+    'StrictHostKeyChecking=no' \
+    'set -x'; do
   if grep -Fq -- "${unexpected}" "${AUR_WORKFLOW}"; then
-    Fail "AUR workflow should not publish: ${unexpected}"
+    Fail "AUR workflow should not contain: ${unexpected}"
   fi
 done
 

@@ -82,7 +82,9 @@ for line in "${pending[@]}"; do
   unzip -p "${directory}/${split}" "lib/${abi}/libroblox.so" \
     >"${directory}/libroblox.so" ||
     Fail "${code} ${abi}: ${split} has no lib/${abi}/libroblox.so"
-  found="$(readelf -n "${directory}/libroblox.so" |
+  # LC_ALL=C keeps readelf's note labels in English; a translated "Build ID"
+  # label would silently yield an empty id and reject a valid mirror.
+  found="$(LC_ALL=C readelf -n "${directory}/libroblox.so" |
     sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p' | head -1)" || found=""
   [[ "${found}" == "${build_id}" ]] ||
     Fail "${code} ${abi}: libroblox.so is ${found:-unnamed}, not ${build_id}"
